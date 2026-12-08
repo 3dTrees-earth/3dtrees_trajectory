@@ -34,7 +34,7 @@ positions. Time and XYZ use the cloud's clock and coordinates.
 
 ## Occlusion COPC
 
-One point per filled, occluded or unobserved voxel centre from ground to canopy top. Extra dimensions: `occlusion`
+One point per voxel centre from ground to canopy top, every class (`--occlusion-skip-empty` leaves empty voxels out). Extra dimensions: `occlusion`
 (1 filled, 2 empty, 3 occluded, 4 unobserved), `nhit`, `nmiss`, `nocc`, `occluded_fraction`
 (`nocc / (nhit + nmiss + nocc)`, NaN when unobserved) and `height_above_ground`. Tags are in the `3dtrees` EVLR
 (record ID 1).

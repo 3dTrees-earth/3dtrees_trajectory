@@ -2,6 +2,10 @@
 
 ## 1.0.0
 
+Re-cut of 1.0.0 (8 Dec 2026):
+
+- The occlusion COPC holds every class, empty (seen-through) voxels included, so viewers can show free space beside filled, occluded and unobserved voxels. `--occlusion-skip-empty` restores the smaller file without them (about 2.5x smaller); the COG is unchanged. Both products record the choice in `OCCLUSION_COPC_EMPTY`.
+
 Re-cut of 1.0.0 (24 Nov 2026):
 
 - Requested occlusion that cannot run (COPC input, delivered paths that cannot be aligned or cover under half the pulses, terrain errors) now fails the job with exit 2 and empties every product, instead of exiting 0 with empty occlusion outputs that a downstream tool could take for a result.

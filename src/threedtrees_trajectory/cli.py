@@ -113,6 +113,9 @@ def _run(argv, output_locks) -> int:
     parser.add_argument("--occlusion-copc", type=Path, help="occlusion voxels as COPC (with --occlusion-cog)")
     parser.add_argument("--occlusion-cog", type=Path,
                         help="occluded share above ground as a COG, with one height band per voxel layer (default 0.5 m)")
+    parser.add_argument("--occlusion-skip-empty", action="store_true",
+                        help="leave empty (seen-through) voxels out of the occlusion COPC, which is then about 2.5x "
+                             "smaller; by default the COPC holds every class")
     parser.add_argument("--dtm", type=Path,
                         help="terrain raster in the cloud CRS for occlusion (nearest cell, lowest hits in gaps)")
     parser.add_argument("--voxel", default="0.5", help="occlusion voxel size and COG height-band step in metres (default 0.5)")
@@ -157,6 +160,8 @@ def _run(argv, output_locks) -> int:
             raise ValueError("A delivered --trajectory is only used for occlusion: add --occlusion-copc and --occlusion-cog.")
         if args.dtm is not None and not occlusion_paths:
             raise ValueError("--dtm requires --occlusion-copc and --occlusion-cog.")
+        if args.occlusion_skip_empty and not occlusion_paths:
+            raise ValueError("--occlusion-skip-empty requires --occlusion-copc and --occlusion-cog.")
         try:
             voxel = float(args.voxel)
         except ValueError:
@@ -518,6 +523,7 @@ def _occlusion(args, path_inputs, resources, info, threads, indexed_clouds, path
             path_method=method, path_quality=path_quality, path_warnings=path_warnings,
             delivered_check=check, threads=threads, prepared=indexed_clouds, single_files=info.single_return_files,
             budget=int(args.grid_memory_gib * 2**30), resources=resources, pathset=pathset,
+            empty=not args.occlusion_skip_empty,
         )
     except (occlusion.TerrainError, CheckpointStorageError):
         raise

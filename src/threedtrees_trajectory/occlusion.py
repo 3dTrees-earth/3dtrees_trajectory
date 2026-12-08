@@ -8,7 +8,7 @@ into a class: filled (any hit), empty (passed, no hit), occluded (only behind re
 Heights above ground use the supplied terrain raster where it has data. The fallback is the lowest filled voxel
 of each column, with columns more than 2 m above their 5 m neighbourhood median replaced by that median.
 
-Outputs: a COPC with one point per voxel between the ground and the canopy top that is not empty (class, counts,
+Outputs: a COPC with one point per voxel between the ground and the canopy top (class, counts,
 occluded fraction, height above ground), and a COG with the voxel columns as pixels and one band per voxel layer
 above ground holding the occluded share of the observed voxels, plus a last band with the column's unobserved share.
 """
@@ -464,7 +464,7 @@ def _copc_header(grid: Grid, crs_wkt: str | None) -> laspy.LasHeader:
     header = laspy.LasHeader(point_format=6, version="1.4")
     header.offsets = grid.origin
     header.scales = np.full(3, 0.001)
-    header.add_extra_dims([laspy.ExtraBytesParams("occlusion", np.uint8, "1 filled 3 occluded 4 unobserved"),
+    header.add_extra_dims([laspy.ExtraBytesParams("occlusion", np.uint8, "1 filled 2 empty 3 occl 4 unobs"),
                            laspy.ExtraBytesParams("nhit", np.uint32, "returns registered here"),
                            laspy.ExtraBytesParams("nmiss", np.uint32, "pulses passing through"),
                            laspy.ExtraBytesParams("nocc", np.uint32, "pulses passing behind returns"),
@@ -508,8 +508,8 @@ def _index_copc(flat: Path, copc: Path, size: int, work: Path, *, tags: dict[str
             stream.write(pack("<I", header.number_of_evlrs + 1))
 
 
-def _voxel_records(header, grid: Grid, xy, centres, heights, classes, inside, counts):
-    keep = inside & (classes != EMPTY)
+def _voxel_records(header, grid: Grid, xy, centres, heights, classes, inside, counts, empty=False):
+    keep = inside if empty else inside & (classes != EMPTY)
     ix, iy, iz = np.nonzero(keep)
     if not len(ix):
         return
@@ -562,7 +562,7 @@ def _ordered_blocks(blocks, classify_block, workers):
 
 
 def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt, tags, work, resources, slots,
-                    raster_columns):
+                    raster_columns, empty=False):
     import rasterio
     from rasterio.shutil import copy as copy_raster
     from rasterio.transform import from_origin
@@ -624,7 +624,7 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
             return None
         classes = classify(*counts)
         totals = np.bincount(classes[inside], minlength=5)
-        points = _voxel_records(header, grid, (xs, ys), centres[z], heights, classes, copc_inside, counts)
+        points = _voxel_records(header, grid, (xs, ys), centres[z], heights, classes, copc_inside, counts, empty)
         shares, seen, hidden = _band_shares(classes, z.start, ground_block, inside, n_bands)
         window = Window(xs.start, ny - ys.stop, xs.stop - xs.start, ys.stop - ys.start)
         return window, points, shares, totals, seen, hidden
@@ -683,9 +683,10 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         dtm: Path | None = None, quality: str | None = None, delivered_check: dict | None = None,
         path_method: str | None = None, path_quality: str | None = None, path_warnings=(),
         budget: int = DEFAULT_BUDGET, resources: RunResources | None = None,
-        threads: int | None = None, prepared=None, single_files=(), pathset=None) -> dict:
+        threads: int | None = None, prepared=None, single_files=(), pathset=None, empty: bool = True) -> dict:
     """Trace disjoint GPS-time windows and sum the voxel counts before classification. ``pathset`` (several
-    delivered paths, each pulse segment on its own path) replaces ``time`` and ``xyz``."""
+    delivered paths, each pulse segment on its own path) replaces ``time`` and ``xyz``. ``empty=False`` leaves the
+    empty (seen-through) voxels out of the COPC."""
     if pathset is None:
         validate_trajectory(time, xyz)
         span = time[0], time[-1]
@@ -742,6 +743,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             if orphan.is_dir():
                 shutil.rmtree(orphan)
         tags = dict(OCCLUSION_GROUND=ground_source, OCCLUSION_TRAJECTORY=source,
+                    OCCLUSION_COPC_EMPTY=str(empty).lower(),
                     OCCLUSION_PATH_METHOD=path_method or source, OCCLUSION_QUALITY=quality or path_quality or "unavailable")
         if ground_source == "dtm+lowest_hit":
             tags["OCCLUSION_GROUND_DTM_SHARE"] = str(ground_shares["dtm"])
@@ -780,7 +782,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             merge, staged_cog = Path(folder), Path(cog_folder) / "occlusion.tif"
             staged_copc = merge / "voxels.copc.laz"
             products = _write_products(grid, layout, layer_ranges, top, ground, staged_copc, staged_cog,
-                                       crs_wkt, tags, merge, resources, slots, raster_columns)
+                                       crs_wkt, tags, merge, resources, slots, raster_columns, empty)
             _validate_source(index)
             os.replace(staged_copc, copc)
             os.replace(staged_cog, cog)

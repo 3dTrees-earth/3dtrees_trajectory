@@ -95,7 +95,7 @@ def test_estimated_path_gives_trajectory_estimated_report_copc_and_cog(tmp_path)
     hit, miss, hidden = (np.asarray(points[name]) for name in ("nhit", "nmiss", "nocc"))
     expected_class = np.select([hit > 0, miss > 0, hidden > 0], [1, 2, 3], default=4)
     np.testing.assert_array_equal(points["occlusion"], expected_class)
-    assert set(np.unique(points["occlusion"])) <= {1, 3, 4}
+    assert set(np.unique(points["occlusion"])) <= {1, 2, 3, 4}
     assert set(section["voxels_ground_to_canopy"]) == {"filled", "empty", "occluded", "unobserved"}
     assert np.all(points["height_above_ground"] >= 0)
     with rasterio.open(cog) as raster:
@@ -420,3 +420,30 @@ def test_delivered_slam_path_in_unix_time_runs_with_warning(tmp_path):
                  "--occlusion-cog", str(cog)]) == 0
     with rasterio.open(cog) as raster:
         assert "converted to gps_sow" in raster.tags()["OCCLUSION_WARNINGS"]
+
+
+def test_the_copc_holds_empty_voxels_unless_skipped(tmp_path):
+    import rasterio
+
+    flight(tmp_path / "f.laz", seconds=6, rate=500)
+    counts = {}
+    for empty in (False, True):
+        copc, cog = tmp_path / f"o{empty}.copc.laz", tmp_path / f"o{empty}.tif"
+        args = [str(tmp_path / "f.laz"), "-o", str(tmp_path / f"p{empty}.csv"),
+                "--occlusion-copc", str(copc), "--occlusion-cog", str(cog)]
+        assert main(args + ([] if empty else ["--occlusion-skip-empty"])) == 0
+        with laspy.open(copc) as reader:
+            classes = np.asarray(reader.read()["occlusion"])
+        counts[empty] = {int(c): int((classes == c).sum()) for c in (1, 2, 3, 4)}
+        with rasterio.open(cog) as raster:
+            assert raster.tags()["OCCLUSION_COPC_EMPTY"] == str(empty).lower()
+    assert counts[False][2] == 0 and counts[True][2] > 0
+    # The other classes and the COG are unchanged; only the empty voxels are added.
+    assert {c: n for c, n in counts[True].items() if c != 2} == {c: n for c, n in counts[False].items() if c != 2}
+    with rasterio.open(tmp_path / "oFalse.tif") as a, rasterio.open(tmp_path / "oTrue.tif") as b:
+        np.testing.assert_array_equal(a.read(), b.read())
+
+
+def test_skip_empty_needs_the_occlusion_outputs(tmp_path):
+    flight(tmp_path / "f.laz", seconds=2, rate=200)
+    assert main([str(tmp_path / "f.laz"), "-o", str(tmp_path / "p.csv"), "--occlusion-skip-empty"]) != 0

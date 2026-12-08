@@ -48,7 +48,7 @@ in GPS-time windows with bounded memory; `--sample` fits it from a bounded sampl
 | File | Contents |
 | --- | --- |
 | `trajectory.csv` | `# format: 3dtrees-trajectory/estimated`, CRS, clock, method, quality, warnings, delivered-path coverage; columns `time,x,y,z,roll,pitch,yaw,name` (attitude and name empty) |
-| `occlusion.copc.laz` | one point per filled, occluded or unobserved voxel: `occlusion` class, `nhit`, `nmiss`, `nocc`, `occluded_fraction`, `height_above_ground` |
+| `occlusion.copc.laz` | one point per voxel from ground to canopy top (empty ones too unless `--occlusion-skip-empty`): `occlusion` class, `nhit`, `nmiss`, `nocc`, `occluded_fraction`, `height_above_ground` |
 | `occlusion.tif` | COG, one band per height layer (`occluded_0-0.5m`, …) plus `unobserved_column`; provenance tags |
 | `*.report.json` | with `--debug`: quality, refusal reason, pairing, per-segment path choice, stage resources |
 
