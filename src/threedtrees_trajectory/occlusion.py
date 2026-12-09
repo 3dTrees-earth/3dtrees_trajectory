@@ -590,8 +590,8 @@ RAW_INTERMEDIATE_BYTES = 8 * GIB  # larger band intermediates are written DEFLAT
 
 
 def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
-    """Add the overview levels the COG driver would create (halving until both sides fit one block). Average
-    resampling keeps the occluded shares within 0-1 and skips NaN; the driver's default (cubic) overshot."""
+    """Add the overview levels the COG driver would create (halving until both sides fit one block). Nearest
+    resampling keeps each overview pixel a real voxel-column share; the driver's default (cubic) overshot 0-1."""
     import rasterio
     from rasterio.enums import Resampling
 
@@ -601,7 +601,7 @@ def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
             factor *= 2
             factors.append(factor)
         if factors:
-            data.build_overviews(factors, Resampling.average)
+            data.build_overviews(factors, Resampling.nearest)
 
 
 def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt, tags, work, resources, slots,
