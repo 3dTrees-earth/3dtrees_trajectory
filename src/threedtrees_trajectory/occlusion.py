@@ -824,6 +824,9 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
                 # about 3.5x faster; the copy then reuses them.
                 _build_cog_overviews(raster, COG_BLOCK, cog_threads)
                 overviews["OVERVIEWS"] = "FORCE_USE_EXISTING"
+                # Pixel-interleaved 512 x 512 tiles of hundreds of bands are ~0.5 GB each and the copy holds several
+                # (7.8 GiB at 0.1 m); band-interleaved tiles are 1 MB with the same pixels.
+                overviews["INTERLEAVE"] = "BAND"
             copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=COG_BLOCK,
                         BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads), **overviews)
             stage["bytes_written"] = cog.stat().st_size
