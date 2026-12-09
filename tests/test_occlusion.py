@@ -543,7 +543,7 @@ def test_scan_positions_follow_occpy_linking(tmp_path):
     kept, xyz, names, skipped = link_scans(clouds, positions, id_slice=(0, 10))  # OccPy str_idxs_ScanPosID
     assert names == ["ScanPos033", "ScanPos035"] and skipped == ["ScanPos099_sort.laz"]
     assert xyz.tolist() == [[1.5, 2.5, 3.5], [4, 5, 6]]
-    kept, _, names, _ = link_scans(clouds[:1], positions, ids=["ScanPos033"])
+    kept, _, names, _ = link_scans(clouds[:1], positions, ids=["ScanPos033.laz"])
     assert names == ["ScanPos033"]
 
 

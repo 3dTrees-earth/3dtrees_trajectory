@@ -323,6 +323,8 @@ def link_scans(clouds, positions: dict[str, np.ndarray], ids=None, id_slice=None
         cloud = Path(cloud)
         if ids is not None:
             scan = ids[index]
+            if id_slice is None and Path(scan).suffix.lower() in (".las", ".laz"):
+                scan = Path(scan).stem  # a dataset name links like a file name
         else:
             scan = cloud.name if id_slice is not None else cloud.stem
         if id_slice is not None:
