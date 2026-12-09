@@ -80,7 +80,7 @@ def _collect_range(path, index, start, stop, total, shift, strides, grid, probe)
 def index_range(path, left, chunk, grid):
     from .window_input import ScanIndex
 
-    scan = ScanIndex([path], grid)
+    scan = ScanIndex([path], grid, spill=False)
     scan.observe(0, chunk)
     blocks = [replace(block, start=block.start + left, stop=block.stop + left) for block in scan.blocks[0]]
     return blocks, scan.summaries[0]

@@ -47,6 +47,7 @@ GIB = 2**30
 DEFAULT_BUDGET = 16 * GIB
 HARD_BUDGET = 64 * GIB
 WINDOW = 128  # XY block size for deriving and writing the products
+BLOCK_BYTES = 512 * 2**20  # working memory of one product-classifying thread
 SPIKE_M = 2.0  # a lowest-hit ground this far above its neighbourhood is vegetation, not ground
 SPIKE_WINDOW_M = 5.0
 TIME_MARGIN = 1.0  # seconds a pulse may lie outside the trajectory's span
@@ -313,11 +314,11 @@ def _fill_nearest(surface: np.ndarray) -> np.ndarray:
     return surface
 
 
-def _xy_windows(grid: Grid):
+def _xy_windows(grid: Grid, size: int = WINDOW):
     nx, ny, _ = grid.shape
-    for x in range(0, nx, WINDOW):
-        for stop in range(ny, 0, -WINDOW):
-            yield slice(x, min(x + WINDOW, nx)), slice(max(0, stop - WINDOW), stop)
+    for x in range(0, nx, size):
+        for stop in range(ny, 0, -size):
+            yield slice(x, min(x + size, nx)), slice(max(0, stop - size), stop)
 
 
 def _surface_indices(nhit: np.ndarray, grid: Grid) -> tuple[np.ndarray, np.ndarray]:
@@ -537,8 +538,8 @@ def _crop(grid, low, high, terrain=None, raster_columns=None):
     return Grid(origin, (nx, ny, stop - offset), grid.voxel), high - offset, ground, spikes
 
 
-def _product_blocks(grid, top, ground):
-    for xy in _xy_windows(grid):
+def _product_blocks(grid, top, ground, size=WINDOW):
+    for xy in _xy_windows(grid, size):
         high = int(top[xy].max(initial=-1))
         if high < 0:
             continue
@@ -722,6 +723,11 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
             profile.update(compress="NONE", predictor=1)
     cache_mib = 512 if wide_raster else 128
     cog_threads = min(slots, 4) if wide_raster else 1
+    # Each classifying thread holds one block of counts, classes and masks (about 72 bytes per voxel). Tall grids
+    # at fine voxels get narrower blocks, so the threads stay within BLOCK_BYTES each (128 columns at 0.5 m).
+    side = WINDOW
+    while side > 16 and side**2 * (72 * nz + 4 * len(names)) > BLOCK_BYTES:
+        side //= 2
     flat = work / "voxels.las"
     raster = work / "voxel_shares.tif"
     classes_total = np.zeros(5, np.int64)
@@ -780,9 +786,9 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
     # Count sums, classification, and record construction share read-only buffers.
     # Keep memory bounded and commit windows to both output streams in grid order.
     blocks = _product_blocks(grid, top if block_top is None else block_top,
-                             ground if block_ground is None else block_ground)
+                             ground if block_ground is None else block_ground, side)
     header = _copc_header(grid, crs_wkt)
-    bytes_per_worker = WINDOW**2 * (72 * nz + 4 * len(names))
+    bytes_per_worker = side**2 * (72 * nz + 4 * len(names))
     with rasterio.Env(GDAL_CACHEMAX=cache_mib * 1024**2, CPL_TMPDIR=str(work)):
         with laspy.open(flat, "w", header=header) as writer, rasterio.open(raster, "w", **profile) as out:
             out.descriptions = tuple(names)
@@ -979,10 +985,11 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             flag = delivered_check["threshold_exceeded"]
             if flag is not None:
                 tags["OCCLUSION_DELIVERED_MISS_MEDIAN_M"] = str(delivered_check["median_m"])
-        specs = [(number, window.memory, (window.count_cells, 3), (window,)) for number, window in enumerate(layout)]
+        specs = [(number, window.memory, (window.count_cells, 3), (window, time_windows.window_layers(window, layer_ranges)))
+                 for number, window in enumerate(layout)]
         specs.sort(key=lambda job: (-layout[job[0]].echoes, -job[1]))
         walk_offset = int(round((grid.origin[2] - full_grid.origin[2]) / grid.voxel))
-        context = (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset, collinear_on,
+        context = (index, grid, time, xyz, work, single_files, None, time_bounds, pathset, collinear_on,
                    cleanup_incomplete, (full_grid, walk_offset))
         spilled = {}
         if partition == "xy_tiles":

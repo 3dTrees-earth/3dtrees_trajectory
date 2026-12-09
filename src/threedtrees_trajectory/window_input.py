@@ -27,14 +27,86 @@ class ScanBlock:
         return self.time_min < upper and self.time_max >= lower
 
 
+@dataclass(frozen=True)
+class _Stored:
+    offset: int
+    count: int
+    columns: str
+    layers: str
+
+
+class _StoredList(list):
+    """A file's block summaries; each is written to the shelf's scratch file and kept as a small handle."""
+
+    def __init__(self, shelf, items=()):
+        super().__init__(shelf.store(item) for item in items)
+        self.shelf = shelf
+
+    def append(self, item):
+        super().append(self.shelf.store(item))
+
+    def extend(self, items):
+        super().extend(self.shelf.store(item) for item in items)
+
+
+class _SummaryShelf:
+    """Per-file column extrema of every indexed block, on scratch instead of in memory (about 6-8 bytes per point:
+    50 GB for a 7-billion-point flight). Only an offset per block stays in memory."""
+
+    def __init__(self, files):
+        self._stream = None
+        self._lists = [_StoredList(self) for _ in range(files)]
+
+    def store(self, summary):
+        if isinstance(summary, _Stored):
+            return summary
+        columns, low, high = summary
+        extreme = max(int(np.abs(low).max(initial=0)), int(np.abs(high).max(initial=0)))
+        layers = np.dtype(np.int16 if extreme < np.iinfo(np.int16).max else np.int32)
+        if self._stream is None:
+            import tempfile
+
+            self._stream = tempfile.TemporaryFile(prefix="trajectory-summaries-")
+        stream = self._stream
+        offset = stream.seek(0, 2)
+        np.ascontiguousarray(columns).tofile(stream)
+        low.astype(layers).tofile(stream)
+        high.astype(layers).tofile(stream)
+        return _Stored(offset, len(columns), columns.dtype.str, layers.str)
+
+    def load(self, stored):
+        stream = self._stream
+        stream.seek(stored.offset)
+        columns = np.fromfile(stream, np.dtype(stored.columns), stored.count)
+        low = np.fromfile(stream, np.dtype(stored.layers), stored.count).astype(np.int32)
+        high = np.fromfile(stream, np.dtype(stored.layers), stored.count).astype(np.int32)
+        return columns, low, high
+
+    def __getitem__(self, index):
+        return self._lists[index]
+
+    def __setitem__(self, index, items):
+        self._lists[index] = items if isinstance(items, _StoredList) else _StoredList(self, items)
+
+    def __len__(self):
+        return len(self._lists)
+
+    def clear(self):
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+        self._lists = [_StoredList(self) for _ in self._lists]
+
+
 class ScanIndex:
     """Keep metadata for source reads, including clock corrections accepted by the path reader."""
 
-    def __init__(self, paths, grid):
+    def __init__(self, paths, grid, *, spill=True):
         self.paths = paths
         self.grid = grid
         self.blocks = [[] for _ in paths]
-        self.summaries = [[] for _ in paths]
+        # Workers that index a record range return plain summaries; the main index keeps them on scratch.
+        self.summaries = _SummaryShelf(len(paths)) if spill and grid is not None else [[] for _ in paths]
         self.repaired = set()
         self.copc = False
         self.source_identity = None
@@ -86,6 +158,11 @@ class ScanIndex:
         for file, blocks in enumerate(self.blocks):
             boundary = []
             for block, summary in zip(blocks, self.summaries[file], strict=True):
+                if isinstance(summary, _Stored):
+                    if not block.overlaps(lower, upper) or block.time_min < lower or block.time_max >= upper:
+                        summary = None
+                    else:
+                        summary = self.summaries.load(summary)
                 count = block.stop - block.start
                 points_read += count
                 if not block.overlaps(lower, upper):
@@ -114,6 +191,13 @@ class ScanIndex:
 
     def release_surfaces(self):
         self.summaries.clear()
+        _trim_heap()
+
+    def __getstate__(self):
+        # Window workers read records only; the summaries stay with the main process.
+        state = dict(self.__dict__)
+        state["summaries"] = [[] for _ in self.paths]
+        return state
 
     def read(self, file, blocks, *, group_pulses=True):
         """Read selected blocks in scanner order, coalescing consecutive record ranges."""
@@ -130,6 +214,16 @@ class ScanIndex:
                     yield from pulse_chunks(_read_ranges(reader, contiguous), TRACE_BATCH)
             else:
                 yield from _read_ranges(reader, blocks)
+
+
+def _trim_heap():
+    """Give freed heap pages back to the system after large releases (glibc keeps them otherwise)."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
 
 
 def _surface_summary(chunk, grid):

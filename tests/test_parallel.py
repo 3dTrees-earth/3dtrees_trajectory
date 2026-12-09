@@ -149,10 +149,10 @@ def test_product_blocks_reuse_column_offsets_for_many_overlapping_windows(tmp_pa
     assert calls == len(windows)
 
 
-def _kill_second_window(index, window):
+def _kill_second_window(index, window, layers=None):
     if index == 1:
         os.kill(os.getpid(), signal.SIGKILL)
-    return time_windows.trace_window(index, window)
+    return time_windows.trace_window(index, window, layers)
 
 
 @needs_untwine

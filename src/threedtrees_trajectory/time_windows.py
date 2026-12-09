@@ -152,7 +152,7 @@ def _tile_sums(cells, side):
 
 
 SPILL_ECHOES = 200_000_000  # echoes per decoding window of the spill pass
-SPILL_FLUSH_BYTES = 8 * 2**20
+SPILL_FLUSH_BYTES = 2**20  # per tile buffer of a spill worker (hundreds of tiles on large flights)
 
 
 @dataclass(frozen=True)
@@ -338,12 +338,12 @@ def _read_spill(path):
             yield coords, sensor, returns, bounds
 
 
-def trace_tile(number, window):
+def trace_tile(number, window, layers=None):
     """Trace the pulses spilled to one tile and count only its columns."""
     index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset = _CONTEXT
     start_wall, start_cpu = perf_counter(), process_time()
     _reset_peak()
-    columns = Columns.from_bounds(window.bounds, *layer_ranges)
+    columns = _window_columns(window, layer_ranges, layers)
     destination, marker = window_files(work, number)
     pending = destination.with_suffix(".part")
     counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
@@ -415,6 +415,21 @@ _CLEANUP = False
 _WALK = None
 
 
+def _window_columns(window, layer_ranges, layers):
+    """Columns of a window, from its own layer slice when the job carries one (workers then hold no whole-grid
+    arrays) or from the worker context."""
+    if layers is None:
+        return Columns.from_bounds(window.bounds, *layer_ranges)
+    xs, ys, zs = window.bounds
+    local = Columns.from_bounds((slice(0, xs.stop - xs.start), slice(0, ys.stop - ys.start), zs), *layers)
+    return Columns(np.array([xs.start, ys.start, xs.stop, ys.stop], np.int32), local.first, local.offsets)
+
+
+def window_layers(window, layer_ranges):
+    xs, ys, _ = window.bounds
+    return tuple(np.ascontiguousarray(part[xs, ys]) for part in layer_ranges)
+
+
 def _walker(grid, columns, counts, owned):
     if _WALK is None:
         return Walker(grid, columns, counts, owned=owned)
@@ -423,11 +438,11 @@ def _walker(grid, columns, counts, owned):
     return Walker(full, shifted, counts, owned=owned)
 
 
-def trace_window(number, window):
+def trace_window(number, window, layers=None):
     index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset = _CONTEXT
     start_wall, start_cpu = perf_counter(), process_time()
     _reset_peak()
-    columns = Columns.from_bounds(window.bounds, *layer_ranges)
+    columns = _window_columns(window, layer_ranges, layers)
     destination, marker = window_files(work, number)
     pending = destination.with_suffix(".part")
     counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
