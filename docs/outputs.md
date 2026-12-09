@@ -18,7 +18,7 @@ when it refuses.
 # attitude: none
 # source_layout: estimated_lines
 # source_file: 1807.las
-# converter: 3dtrees_trajectory 1.0.0
+# converter: 3dtrees_trajectory 1.1.0
 # method: lines              (lines, scan_angle, lines_scan_angle)
 # quality: good              (good, rough, unreliable)
 # warning: …                 (zero or more)

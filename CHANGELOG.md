@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.1.0
+
+Occlusion follows OccPy 0.3.0 (Kükenbrink et al. 2017; dkueken/OccPy, MIT) voxel by voxel and gains every OccPy
+capability. On dataset 1925 and on OccPy's TLS demo, each voxel's class and hit, miss and occluded counts equal
+upstream OccPy 45b60f2 on the same float grid (0 mismatches at 0.5 m and 0.1 m).
+
+- **Exact OccPy traversal.** Echo coordinates are no longer nudged by `voxel·1e-7`, and rays step on the uncropped
+  grid as OccPy steps on its plot, so ties at voxel faces resolve as in OccPy. At 0.5 m the 1925 production COG keeps
+  every pixel.
+- **Collinear sensor positions** (`--occlusion-collinear-sensor auto|on|off`, OccPy `move_senspos_to_collinearity`):
+  each multi-return pulse's sensor moves onto its first–last return line. `auto` (default) applies it to a delivered
+  path whose median miss exceeds 0.1 m, e.g. a GNSS/IMU path without the scanner lever arm (1925: 0.248 m forward;
+  occluded share 0.15 % → 3.07 % at 0.5 m, 6.3 % → 22.4 % at 0.1 m). Products record `OCCLUSION_SENSOR`.
+- **OccPy options**: `--occlusion-extent` (plot_dim), `--dsm` (canopy top), `--occlusion-lower-threshold` (adds OccPy's
+  column fraction OcclFrac2D as a COG band; with `--dtm` the DTM is read as OccPy reads it),
+  `--occlusion-cleanup-incomplete-pulses` (cleanup_incomplete_pulses). All off by default.
+- **TLS** (`--scan-positions`, `--scan-ids`, `--scan-id-slice`): one file per scan, pulses start at the scan
+  position, scans linked to positions as in OccPy. Needs GPS time. The 3Dtrees default workflow stays ULS/MLS.
+- **0.1 m voxels on large flights.** When GPS-time windows would repeat the grid (more than 8 GiB of counts), the
+  cloud is decoded once and each pulse is spilled to the square XY tiles its ray can reach; tiles count only their
+  own columns. Products are byte-identical to time windows. 1844 (7.7 GB, 678 M points) at 0.1 m: 47 min, 7 GiB
+  main and 15.5 GiB worker memory, 48 GB counts (1.0.0 could not plan it).
+- The lowest-hit ground median runs on 0.5 m cells below 0.5 m voxels (minutes → seconds at 0.1 m).
+- COG overviews are built before the COG copy (3.5x faster for many bands) with nearest resampling: overview pixels
+  are real column shares (the driver's cubic default gave −0.16 to 1.20). Full-resolution pixels are unchanged.
+- Untwine's temporary bins and the voxel LAS are removed as soon as the COPC exists; band intermediates above
+  8 GiB are written compressed.
+
 ## 1.0.0
 
 Re-cut of 1.0.0 (8 Dec 2026):

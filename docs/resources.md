@@ -50,6 +50,20 @@
 
 Memory grows about (0.5/voxel)^2.5 below 0.5 m. Very large flights at 0.25 m can exceed 140 GB and then exit 127.
 
+### 0.1 m (1.1.0, XY tiles with decode-once spill)
+
+| Dataset at 0.1 m, 10 cores | 2014 (0.48 GB, 52 M points, 0.5 km²) | 1844 (7.7 GB, 678 M points) |
+| --- | ---: | ---: |
+| wall | 18–31 min (geos under load) | 47 min |
+| peak RSS main / all workers | 15.7 GiB / 11–25 GiB | 7.0 GiB / 15.5 GiB |
+| counts on scratch | 12.8 GB | 48 GB |
+| COPC (empty voxels left out) / COG | 2.8 GB / 1.1–2.3 GB | 2.6 GB / 0.8 GB |
+| occluded share (0.5 m) | 24.7 % (5.3 %) | 2.2 % (0.49 %) |
+
+Memory at 0.1 m follows the plot area more than the point count: the main process keeps per-column arrays for the
+whole grid (2585, 2.7 km², 7 B points: 57 GiB main). Scratch holds the counts (12 bytes per stored voxel), the spill
+(about 24–48 bytes per echo and tile reached) and the product intermediates.
+
 ## Galaxy Europe (TPV)
 
 `usegalaxy-eu/infrastructure-playbook` `files/galaxy/tpv/tools.yml`, from the 1.0.0 CPU-scaling benchmark:
@@ -57,7 +71,7 @@ Memory grows about (0.5/voxel)^2.5 below 0.5 m. Very large flights at 0.25 m can
 ```yaml
 cores: 6 if input_size <= 5 else 10
 mem: min(140, 20 + (input_size * 0.55))            # GB, input = standardized LAZ collection
-rules:                                             # voxels under 0.5 m
+rules:                                             # voxels under 0.5 m (1.1.0 draft for 0.1 m below)
   mem: min(140, 20 + (input_size * 0.55) * (0.5 / voxel) ** 2.75)
 ```
 
@@ -119,3 +133,13 @@ The archive and replay ran separately on the 3Dtrees compute server. Replay jobs
 Across all 36 jobs the median wall time was 17.06 s, compared with 26.97 s in the archive. Peak replay process
 RSS was 3.56 GB. The largest input charged 77.30 GB to its cgroup, which also accounted for file cache.
 For 2585, the delivered-path median horizontal error remains 37.8 m. Quality labels measure pulse fit residuals.
+
+Draft for 1.1.0 at 0.1 m (from the runs above; not deployed):
+
+```yaml
+rules:
+  - if: voxel <= 0.15
+    mem: min(140, 32 + input_size * 3)               # 2014: 33 GB (needs ~27), 1844: 55 GB (needs ~23)
+```
+
+Flights above about 1.5 km² at 0.1 m (e.g. 2585) need more than 140 GB until the main process keeps per-tile arrays.
