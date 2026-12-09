@@ -558,5 +558,7 @@ def test_tls_scan_positions_trace_each_scan_from_its_station(tmp_path):
                  "--occlusion-cog", str(cog), "--debug", "--report", str(report), "--voxel", "1"]) == 0
     data = json.loads(report.read_text())
     assert data["occlusion"]["trajectory"] == "stations" and data["occlusion"]["traversed_pulses"] > 0
+    assert main([str(cloud), "--scan-positions", str(positions), "--occlusion-copc", str(copc),
+                 "--occlusion-cog", str(cog), "--voxel", "1"]) == 0  # no report or path CSV needed
     assert main([str(cloud), "--scan-positions", str(positions), "-o", str(tmp_path / "t.csv"),
                  "--occlusion-copc", str(copc), "--occlusion-cog", str(cog)]) == 2

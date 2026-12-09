@@ -149,7 +149,7 @@ def _run(argv, output_locks) -> int:
     args, unknown = parser.parse_known_intermixed_args(argv)
     if args.report is not None and not args.debug:
         parser.error("--report requires --debug")
-    if args.output is None and args.trajectory is None and args.report is None:
+    if args.output is None and args.trajectory is None and args.report is None and args.scan_positions is None:
         parser.error("the following argument is required: -o/--output")
     if args.debug and args.output is None and args.report is None:
         parser.error("--debug without -o/--output requires --report PATH")
