@@ -344,6 +344,67 @@ def _ground_from_lowest(lowest: np.ndarray, grid: Grid, raster_columns=None) -> 
     return ground, int(spikes.sum())
 
 
+def _occpy_surface(path: Path, grid: Grid) -> np.ndarray:
+    """A terrain or surface raster on the voxel columns as OccPy's normalize_occlusion_grids reads it
+    (OccPy 0.3.0, MIT): crop to the grid extent and read bilinearly at the voxel size when pixel size or extent
+    differ (TerrainModel.crop2extent), flip to south-up and fill nodata (rasterio fillnodata). Indexed [x, y]."""
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.fill import fillnodata
+    from rasterio.io import MemoryFile
+    from rasterio.windows import from_bounds
+
+    nx, ny = grid.shape[:2]
+    min_x, min_y = (float(v) for v in grid.origin[:2])
+    max_x, max_y = min_x + nx * grid.voxel, min_y + ny * grid.voxel
+    target = (min_x, max_y, max_x, min_y)
+
+    def crop(dataset, memory):
+        window = from_bounds(min_x, min_y, max_x, max_y, dataset.transform)
+        data = dataset.read(1, window=window)[np.newaxis]
+        profile = dataset.profile.copy()
+        profile.update(height=data.shape[-2], width=data.shape[-1], transform=dataset.window_transform(window),
+                       count=data.shape[0])
+        with memory.open(**profile) as cropped:
+            cropped.write(data)
+        cropped = memory.open()
+        scale_x, scale_y = cropped.res[0] / grid.voxel, cropped.res[1] / grid.voxel
+        data = cropped.read(out_shape=(cropped.count, int(cropped.height * scale_y), int(cropped.width * scale_x)),
+                            resampling=Resampling.bilinear)
+        profile = cropped.profile.copy()
+        profile.update(height=data.shape[-2], width=data.shape[-1],
+                       transform=cropped.transform * cropped.transform.scale(1 / scale_x, 1 / scale_y))
+        resampled = MemoryFile()
+        with resampled.open(**profile) as out:
+            out.write(data)
+        return resampled, resampled.open()
+
+    files = []
+    try:
+        dataset = rasterio.open(path)
+        files.append(dataset)
+        if dataset.res[0] != grid.voxel:
+            memory = MemoryFile()
+            files.append(memory)
+            memory, dataset = crop(dataset, memory)
+            files += [memory, dataset]
+        bounds = dataset.bounds
+        if (bounds.left, bounds.top, bounds.right, bounds.bottom) != target:
+            memory = MemoryFile()
+            files.append(memory)
+            memory, dataset = crop(dataset, memory)
+            files += [memory, dataset]
+        nodata = dataset.nodatavals[0]
+        data = np.flipud(dataset.read(1))
+        data = fillnodata(data, mask=data != nodata)
+    finally:
+        for handle in reversed(files):
+            handle.close()
+    if data.shape != (ny, nx):
+        raise TerrainError(f"{path.name} does not cover the occlusion grid ({nx} x {ny} columns) at {grid.voxel} m.")
+    return data.T.astype(np.float64)
+
+
 MEDIAN_CELL_M = 0.5  # finer voxels take the spike median on cells of about this size
 
 
@@ -614,7 +675,8 @@ def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
 
 
 def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt, tags, work, resources, slots,
-                    raster_columns, empty=False, surface_columns=None, lower_threshold=None):
+                    raster_columns, empty=False, surface_columns=None, lower_threshold=None, occpy_base=None,
+                    dsm_index=None, block_ground=None, block_top=None):
     import rasterio
     from rasterio.shutil import copy as copy_raster
     from rasterio.transform import from_origin
@@ -680,13 +742,30 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         copc_inside = (heights >= 0) & below_canopy
         ground_block = ground_layers[xs, ys]
         inside = (layers[z] >= ground_block[:, :, None]) & below_canopy
-        if not (inside.any() or copc_inside.any()):
+        if not (inside.any() or copc_inside.any()) and occpy_base is None:
             return None
         classes = classify(*counts)
         totals = np.bincount(classes[inside], minlength=5)
         points = _voxel_records(header, grid, (xs, ys), centres[z], heights, classes, copc_inside, counts, empty)
         shares, seen, hidden = _band_shares(classes, z.start, ground_block, inside, n_bands)
-        if lower_threshold is not None:
+        if lower_threshold is not None and occpy_base is not None:
+            # OccPy's OcclFrac2D: voxels from zind_dtm + ceil(threshold / voxel) up to, not including, zind_dsm or
+            # the last voxel with a hit (a column without hits runs to the grid's last layer, as its slice does);
+            # an empty profile gives 0.
+            low = occpy_base[xs, ys] + skip_layers
+            if dsm_index is not None:
+                high = dsm_index[xs, ys]
+            else:
+                high = np.where(local_top >= 0, local_top, grid.shape[2] - 1)
+            above = (layers[z] >= low[:, :, None]) & (layers[z] < high[:, :, None])
+            column = above.sum(axis=2)
+            hidden_column = (above & (classes == OCCLUDED)).sum(axis=2)
+            fraction = np.zeros(column.shape, np.float32)
+            np.divide(hidden_column, column, out=fraction, where=column > 0)
+            shares = np.concatenate((shares, fraction.T[None, ::-1, :]))
+            column_totals[0] += int(hidden_column.sum())
+            column_totals[1] += int(column.sum())
+        elif lower_threshold is not None:
             above = inside & (layers[z] >= ground_block[:, :, None] + skip_layers)
             column = above.sum(axis=2)
             hidden_column = (above & (classes == OCCLUDED)).sum(axis=2)
@@ -700,7 +779,8 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
 
     # Count sums, classification, and record construction share read-only buffers.
     # Keep memory bounded and commit windows to both output streams in grid order.
-    blocks = _product_blocks(grid, top, ground)
+    blocks = _product_blocks(grid, top if block_top is None else block_top,
+                             ground if block_ground is None else block_ground)
     header = _copc_header(grid, crs_wkt)
     bytes_per_worker = WINDOW**2 * (72 * nz + 4 * len(names))
     with rasterio.Env(GDAL_CACHEMAX=cache_mib * 1024**2, CPL_TMPDIR=str(work)):
@@ -802,19 +882,28 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         terrain, terrain_warnings = _sample_dtm(dtm, full_grid, crs_wkt) if dtm is not None else (None, [])
         raster_columns = np.isfinite(terrain) if terrain is not None else None
         terrain_digest = hashlib.sha256(terrain).hexdigest() if terrain is not None else None
-        surface_columns, surface_digest = None, None
+        surface_columns, surface_digest, dsm_index = None, None, None
         if dsm is not None:
+            with open_dtm(dsm, crs_wkt):
+                pass
             # OccPy's normalize_occlusion_output with a DSM: each column runs up to, not including, the voxel
-            # holding the DSM height. Columns without DSM keep their highest hit.
-            surface, surface_warnings = _sample_dtm(dsm, full_grid, crs_wkt)
-            terrain_warnings = [*terrain_warnings, *(w.replace("using lowest hits", "using highest hits")
-                                                     for w in surface_warnings)]
+            # holding the DSM height (zind_dsm), from the DSM as OccPy resamples it.
+            surface = _occpy_surface(dsm, full_grid)
             surface_columns = np.isfinite(surface)
             surface_digest = hashlib.sha256(surface).hexdigest()
-            dsm_top = np.floor((surface - full_grid.origin[2]) / full_grid.voxel) - 1
-            high = np.where(surface_columns, np.clip(dsm_top, -1, full_grid.shape[2] - 1), high).astype(np.int32)
-            del surface, dsm_top
+            dsm_index = np.floor((surface - full_grid.origin[2]) / full_grid.voxel)
+            high = np.where(surface_columns, np.clip(dsm_index - 1, -1, full_grid.shape[2] - 1), high).astype(np.int32)
+            del surface
+        occpy_base = None
+        if lower_threshold is not None and dtm is not None:
+            # OccPy's OcclFrac2D needs its own ground index (zind_dtm) from the DTM as OccPy resamples it.
+            occpy_base = np.floor((_occpy_surface(dtm, full_grid) - full_grid.origin[2]) / full_grid.voxel)
         grid, top, ground, spikes = _crop(full_grid, low, high, terrain, raster_columns)
+        if occpy_base is not None:
+            # The band spans whole columns (OccPy reads up to the grid top where a column has no hit): keep the
+            # uncropped grid and store full columns from the lower of both grounds.
+            offset = round((grid.origin[2] - full_grid.origin[2]) / full_grid.voxel)
+            grid, top = full_grid, np.where(top >= 0, top + offset, top)
         del terrain
         del low, high
         extent.update(grid_shape=list(grid.shape), grid_voxels=math.prod(grid.shape))
@@ -827,6 +916,12 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         if raster_count:
             ground_source = "dtm" if raster_count == total_columns else "dtm+lowest_hit"
     layer_ranges = ray_walk.layers(grid, top, ground)
+    block_ground, block_top = ground, top
+    if occpy_base is not None:
+        first = np.clip(np.minimum(layer_ranges[0], occpy_base), 0, grid.shape[2]).astype(np.int32)
+        layer_ranges = first, np.full(grid.shape[:2], grid.shape[2], np.int32)
+        block_ground = np.minimum(ground, grid.origin[2] + occpy_base * grid.voxel)
+        block_top = np.full(grid.shape[:2], grid.shape[2] - 2, np.int32)
     with _stage(resources, "plan GPS-time windows") as planning:
         layout = time_windows.plan(index, grid, time, xyz, time_bounds, slots, min(budget, available_memory()), layer_ranges,
                                    pathset=pathset, stats=planning)
@@ -919,7 +1014,8 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             staged_copc = merge / "voxels.copc.laz"
             products = _write_products(grid, layout, layer_ranges, top, ground, staged_copc, staged_cog,
                                        crs_wkt, tags, merge, resources, slots, raster_columns, empty,
-                                       surface_columns, lower_threshold)
+                                       surface_columns, lower_threshold, occpy_base, dsm_index,
+                                       block_ground, block_top)
             _validate_source(index)
             os.replace(staged_copc, copc)
             os.replace(staged_cog, cog)
