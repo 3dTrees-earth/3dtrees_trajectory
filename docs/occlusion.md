@@ -121,3 +121,23 @@ Untwine randomizes COPC overview sampling. For regression checks, compare decode
 `--voxel` sets both the voxel edge and the COG height-band step (default 0.5 m; CLI range 0.05–10 m, Galaxy form
 0.25–2 m). Memory grows steeply below 0.5 m: dataset 1844 (7.7 GB) peaked at 6.3 GiB with 0.5 m and 35.9 GiB with
 0.25 m, about (0.5/voxel)^2.5. See [resources.md](resources.md#voxel-size).
+
+## OccPy options and TLS
+
+The occlusion follows OccPy 0.3.0 (Kükenbrink et al. 2017; MIT, Daniel Kükenbrink) voxel by voxel. On dataset 1925
+and on OccPy's TLS demo (Zenodo 21281997), every voxel's class and hit, miss and occluded counts equal upstream
+OccPy 45b60f2 on the same float grid.
+
+| Option | OccPy setting | Default |
+| --- | --- | --- |
+| `--occlusion-extent MINX MINY MINZ MAXX MAXY MAXZ` | `plot_dim` (maxima extended to whole voxels) | cloud bounding box |
+| `--occlusion-collinear-sensor auto/on/off` | `move_senspos_to_collinearity` | auto: on for a delivered path missing the pulse lines by > 0.1 m |
+| `--occlusion-cleanup-incomplete-pulses` | `cleanup_incomplete_pulses` | off: incomplete pulses are skipped |
+| `--dsm PATH` | DSM in `normalize_occlusion_output`: each column up to, not including, the DSM voxel | highest hit |
+| `--occlusion-lower-threshold M` | `lower_threshold` and `OcclFrac2D`: an extra COG band, occluded over all voxels from ground + M to the top; with `--dtm` the DTM is read as OccPy does (crop, bilinear at voxel size, fill nodata) | no band |
+| `--scan-positions CSV` (+ `--scan-ids`, `--scan-id-slice START END`) | TLS: one file per scan, sensor at the scan position (`define_sensor_pos`, `str_idxs_ScanPosID`) | moving path |
+
+TLS reads OccPy's sensor-position file (`#Name,X,Y,Z,...`) or a 3Dtrees station CSV (name, x, y, z). Each cloud's scan
+id is its file name without extension, the given `--scan-ids`, or the slice of the file name or id; clouds without a
+position are skipped with a warning, as in OccPy. TLS runs occlusion only (no `-o`, no `--trajectory`) and needs
+GPS time to group returns into pulses.

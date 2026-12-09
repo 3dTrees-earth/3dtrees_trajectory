@@ -125,6 +125,14 @@ def _run(argv, output_locks) -> int:
     parser.add_argument("--dsm", type=Path,
                         help="surface raster in the cloud CRS as the occlusion canopy top (OccPy's DSM: each column "
                              "up to, not including, the DSM voxel; highest hits in gaps)")
+    parser.add_argument("--scan-positions", type=Path,
+                        help="TLS: scan positions (OccPy's sensor-position file, #Name,X,Y,Z, or a 3Dtrees station "
+                             "CSV). Each cloud is one scan; its pulses start at its scan position (OccPy TLS mode)")
+    parser.add_argument("--scan-ids", nargs="+", metavar="ID",
+                        help="TLS: scan id of each cloud in order (default: the file name without extension)")
+    parser.add_argument("--scan-id-slice", type=int, nargs=2, metavar=("START", "END"),
+                        help="TLS: take the scan id as this slice of the file name or given id "
+                             "(OccPy's str_idxs_ScanPosID)")
     parser.add_argument("--occlusion-extent", type=float, nargs=6, metavar=("MINX", "MINY", "MINZ", "MAXX", "MAXY", "MAXZ"),
                         help="occlusion grid extent (OccPy's plot_dim), maxima extended to whole voxels; "
                              "default: the cloud's bounding box")
@@ -156,7 +164,8 @@ def _run(argv, output_locks) -> int:
     oom = None
     try:
         clouds = [path.resolve() for path in args.clouds]
-        inputs = clouds + [path.resolve() for path in (*(args.trajectory or ()), args.dtm, args.dsm) if path is not None]
+        inputs = clouds + [path.resolve() for path in (*(args.trajectory or ()), args.dtm, args.dsm, args.scan_positions)
+                           if path is not None]
         resolved_products = tuple(path.resolve() for path in products)
         destinations = resolved_products
         if report_path is not None:
@@ -168,7 +177,15 @@ def _run(argv, output_locks) -> int:
         safe_products = bool(products)
         if unknown:
             raise ValueError(f"Unrecognized arguments: {' '.join(unknown)}")
-        if args.output is None and args.trajectory is None:
+        if args.scan_positions is not None:
+            if not occlusion_paths:
+                raise ValueError("--scan-positions requires --occlusion-copc and --occlusion-cog.")
+            if args.output is not None or args.trajectory is not None:
+                raise ValueError("TLS scans have no moving path: drop -o/--output and --trajectory with --scan-positions.")
+            _link_tls(args)
+        elif args.scan_ids is not None or args.scan_id_slice is not None:
+            raise ValueError("--scan-ids and --scan-id-slice require --scan-positions.")
+        if args.output is None and args.trajectory is None and args.scan_positions is None:
             raise ValueError("Specify the trajectory CSV with -o/--output.")
         if len(occlusion_paths) == 1:
             raise ValueError("Occlusion writes both products: give --occlusion-copc and --occlusion-cog.")
@@ -286,7 +303,11 @@ def _process(args, output_locks, resources, threads, error_message, products, re
                     except (OSError, ValueError, LaspyException, LazrsError, StructError, EOFError, OverflowError) as error:
                         raise_if_oom(error)
                     stage["full_window_fit"] = "streamed" if streamed is not None else "standard reader"
-                if streamed is None:
+                if args.scan_positions is not None:
+                    # TLS: no path to fit. Index the scans for occlusion only.
+                    if isinstance(indexed_clouds, tuple) and not indexed_clouds[0].copc:
+                        indexed_clouds[0].populate()
+                elif streamed is None:
                     # The in-memory reader always samples: all pulses are fitted only by the streamed GPS-time
                     # windows, so memory stays bounded for any input size.
                     pulses, _ = read_pulses(args.clouds, full=all_pulses and FULL_IN_MEMORY, info=info,
@@ -296,13 +317,13 @@ def _process(args, output_locks, resources, threads, error_message, products, re
                     result, pulses, info = streamed
                 stage.update(bytes_read=sum(path.stat().st_size for path in args.clouds),
                              parallel_record_workers=info.read_workers)
-            if not len(pulses):
+            if args.scan_positions is None and not len(pulses):
                 raise NoTrajectory("No usable pulses could be reconstructed from the input.")
             evidence = "given"
             with resources.stage("platform check"):
                 if streamed is not None:
                     evidence = result.evidence
-                elif args.trajectory is not None or not args.no_platform_check:
+                elif args.scan_positions is None and (args.trajectory is not None or not args.no_platform_check):
                     platform, evidence = detect_platform(pulses)
                     if platform == "static":
                         raise ValueError(STATIC_REFUSAL.format(evidence=evidence))
@@ -355,7 +376,7 @@ def _process(args, output_locks, resources, threads, error_message, products, re
                     write_empty(args.output)
                 else:
                     write_csv(args.output, info, result, delivered_check=delivered_check)
-            if safe_report:
+            if safe_report and pulses is not None:
                 data["pulse_check"] = {
                     "kept": len(pulses), "multi_return_share": round(pulses.multi_share, 6),
                     "has_scan_angle": pulses.has_scan_angle, "complete_multi_pulses": info.multi_pulses,
@@ -434,6 +455,8 @@ def _occlusion_path(args, result, pulses, resources, cloud_time_system="none", c
 
     from . import occlusion
 
+    if args.scan_positions is not None:
+        return args.stations, None, "stations", None
     if args.trajectory is not None:
         with resources.stage("delivered-path check") as stats:
             try:
@@ -454,6 +477,23 @@ def _occlusion_path(args, result, pulses, resources, cloud_time_system="none", c
     time = np.array([f.time for f in result.fits], float)
     xyz = np.array([f.xyz for f in result.fits], float).reshape(-1, 3)
     return time, xyz, result.method, None
+
+
+def _link_tls(args):
+    """Link each cloud to its scan position as OccPy does; unlinked scans are skipped with a warning."""
+    from .paths import StationSet, link_scans, read_scan_positions
+
+    if args.scan_ids is not None and len(args.scan_ids) != len(args.clouds):
+        raise ValueError("--scan-ids needs one id per cloud.")
+    positions = read_scan_positions(args.scan_positions)
+    kept, stations, names, skipped = link_scans(args.clouds, positions, args.scan_ids, args.scan_id_slice)
+    for name in skipped:
+        print(f"warning: no scan position for {name}; this scan is skipped.", file=sys.stderr)
+    if not kept:
+        raise ValueError("No cloud could be linked to a scan position. Check the scan ids.")
+    args.clouds = kept
+    args.stations = StationSet(stations, names)
+    args.skipped_scans = skipped
 
 
 def _delivered_file(occlusion, path, pulses, cloud_time_system, cloud_crs, cloud_vertical, partial=False):
@@ -538,12 +578,18 @@ def _occlusion(args, path_inputs, resources, info, threads, indexed_clouds, path
     if isinstance(indexed_clouds, dict):
         return indexed_clouds
     pathset = None
-    if xyz is None:  # several delivered paths
+    if xyz is None:  # several delivered paths, or TLS scan stations
         pathset, time = time, None
+    if method == "stations":
+        blocks = [block for file_blocks in indexed_clouds[0].blocks for block in file_blocks]
+        if not blocks:
+            return {"error": "The scans have no GPS time to group returns into pulses."}
+        pathset = pathset.with_time_range(min(b.time_min for b in blocks), max(b.time_max for b in blocks))
     try:
         return occlusion.run(
             args.clouds, time, xyz, args.occlusion_copc, args.occlusion_cog, voxel=args.voxel,
-            dtm=args.dtm, scratch=args.occlusion_copc.resolve().parent, source="delivered" if check else "estimated",
+            dtm=args.dtm, scratch=args.occlusion_copc.resolve().parent,
+            source="stations" if method == "stations" else "delivered" if check else "estimated",
             quality="rough" if method in ("scan_angle", "lines_scan_angle") or info.single_return_files else None,
             path_method=method, path_quality=path_quality, path_warnings=path_warnings,
             delivered_check=check, threads=threads, prepared=indexed_clouds, single_files=info.single_return_files,

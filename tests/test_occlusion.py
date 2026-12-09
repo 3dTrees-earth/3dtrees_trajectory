@@ -526,3 +526,37 @@ def test_dsm_top_and_occpy_column_band_run(tmp_path):
         assert raster.tags()["OCCLUSION_TOP"] == "dsm"
         band = raster.read(raster.count)
         assert np.isfinite(band).all() and ((band >= 0) & (band <= 1)).all()
+
+
+def test_scan_positions_follow_occpy_linking(tmp_path):
+    from threedtrees_trajectory.paths import link_scans, read_scan_positions
+
+    occpy = tmp_path / "ScanPositions.txt"
+    occpy.write_text("#Name,X,Y,Z,Roll,Pitch,Yaw,ID\nScanPos033,1.5,2.5,3.5,0,0,0,33\nScanPos035,4,5,6,0,0,0,35\n")
+    stations = tmp_path / "stations.csv"
+    stations.write_text("# format: 3dtrees-trajectory/2\n# kind: stations\ntime,x,y,z,roll,pitch,yaw,name\n"
+                        ",10,20,30,,,,A\n,11,21,31,,,,B\n")
+    positions = read_scan_positions(occpy)
+    assert list(positions) == ["ScanPos033", "ScanPos035"] and positions["ScanPos035"].tolist() == [4, 5, 6]
+    assert read_scan_positions(stations)["B"].tolist() == [11, 21, 31]
+    clouds = [tmp_path / "ScanPos033_sort.laz", tmp_path / "ScanPos099_sort.laz", tmp_path / "ScanPos035_sort.laz"]
+    kept, xyz, names, skipped = link_scans(clouds, positions, id_slice=(0, 10))  # OccPy str_idxs_ScanPosID
+    assert names == ["ScanPos033", "ScanPos035"] and skipped == ["ScanPos099_sort.laz"]
+    assert xyz.tolist() == [[1.5, 2.5, 3.5], [4, 5, 6]]
+    kept, _, names, _ = link_scans(clouds[:1], positions, ids=["ScanPos033"])
+    assert names == ["ScanPos033"]
+
+
+@needs_untwine
+def test_tls_scan_positions_trace_each_scan_from_its_station(tmp_path):
+    cloud = tmp_path / "scan1.laz"
+    time, xyz = flight(cloud, seconds=2, rate=300)
+    positions = tmp_path / "positions.csv"
+    positions.write_text("name,x,y,z\nscan1,1000,2005,60\n")
+    copc, cog, report = tmp_path / "o.copc.laz", tmp_path / "o.tif", tmp_path / "r.json"
+    assert main([str(cloud), "--scan-positions", str(positions), "--occlusion-copc", str(copc),
+                 "--occlusion-cog", str(cog), "--debug", "--report", str(report), "--voxel", "1"]) == 0
+    data = json.loads(report.read_text())
+    assert data["occlusion"]["trajectory"] == "stations" and data["occlusion"]["traversed_pulses"] > 0
+    assert main([str(cloud), "--scan-positions", str(positions), "-o", str(tmp_path / "t.csv"),
+                 "--occlusion-copc", str(copc), "--occlusion-cog", str(cog)]) == 2

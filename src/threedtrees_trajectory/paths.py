@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -237,3 +238,99 @@ def assigned_miss(pulses, pathset: PathSet) -> dict:
     median, p95 = np.percentile(miss, [50, 95])
     return dict(usable_pulses=len(miss), threshold_m=0.1, median_m=float(median), p95_m=float(p95),
                 threshold_exceeded=bool(median > 0.1))
+
+
+class StationSet:
+    """Static scan positions (TLS): every pulse of a file starts at that file's scan position, as in OccPy's TLS
+    mode (OccPy 0.3.0, MIT, Daniel Kukenbrink). Offers the PathSet interface used by occlusion."""
+
+    def __init__(self, stations: np.ndarray, names: list[str], time_range: tuple[float, float] | None = None):
+        self.stations = np.asarray(stations, np.float64).reshape(-1, 3)
+        self.names = list(names)
+        self._time_range = time_range
+        self.used = list(range(len(self.stations)))
+
+    @property
+    def time_range(self) -> tuple[float, float]:
+        if self._time_range is None:
+            raise ValueError("The scan stations need the clouds' GPS time range.")
+        return self._time_range
+
+    def with_time_range(self, low: float, high: float) -> "StationSet":
+        return StationSet(self.stations, self.names, (float(low), float(high)))
+
+    def digest(self) -> str:
+        key = hashlib.sha256(np.ascontiguousarray(self.stations, "<f8").tobytes())
+        key.update("\n".join(self.names).encode("utf-8"))
+        return key.hexdigest()[:24]
+
+    def assign(self, seconds: np.ndarray, file: int, source: np.ndarray) -> np.ndarray:
+        return np.full(len(seconds), file, np.int64)
+
+    def positions(self, seconds: np.ndarray, which: np.ndarray):
+        return tuple(np.ascontiguousarray(self.stations[which, axis]) for axis in range(3))
+
+    def bounds(self, first: float, last: float):
+        return self.stations.min(axis=0), self.stations.max(axis=0)
+
+
+ID_COLUMNS = ("name", "scanpos", "scan", "station", "id")
+XYZ_COLUMNS = (("x", "easting", "e"), ("y", "northing", "n"), ("z", "elevation", "height", "h"))
+
+
+def read_scan_positions(path) -> dict[str, np.ndarray]:
+    """Scan id -> x, y, z from OccPy's sensor-position file (``#Name,X,Y,Z,...``) or a 3Dtrees station CSV
+    (``# key: value`` lines, then a header with name and x, y, z). Comma, semicolon, tab or space separated."""
+    import csv
+
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        lines = [line.rstrip("\r\n") for line in stream if line.strip()]
+    lines = [line for line in lines if not (line.lstrip().startswith("#") and ":" in line.split(",")[0])]
+    if not lines:
+        raise ValueError(f"{Path(path).name}: no scan positions")
+    header = lines[0].lstrip("#").strip()
+    dialect = csv.Sniffer().sniff(header, delimiters=",;\t ")
+    rows = list(csv.reader([header, *lines[1:]], dialect, skipinitialspace=True))
+    names = [column.strip().lower() for column in rows[0]]
+
+    def column(options):
+        for option in options:
+            if option in names:
+                return names.index(option)
+        raise ValueError(f"{Path(path).name}: no column {options[0]!r} in {rows[0]}")
+
+    key = column(ID_COLUMNS)
+    xyz = [column(options) for options in XYZ_COLUMNS]
+    positions = {}
+    for row in rows[1:]:
+        if len(row) <= max(key, *xyz):
+            continue
+        scan = row[key].strip()
+        if scan in positions:
+            raise ValueError(f"{Path(path).name}: scan position {scan!r} appears more than once")
+        positions[scan] = np.array([float(row[k]) for k in xyz])
+    if not positions:
+        raise ValueError(f"{Path(path).name}: no scan positions")
+    return positions
+
+
+def link_scans(clouds, positions: dict[str, np.ndarray], ids=None, id_slice=None):
+    """OccPy's link_scan_positions: each cloud's scan id is its file stem, or ``ids[i]`` when given, or the slice
+    ``[start:end]`` of its file name (OccPy's str_idxs_ScanPosID) or given id. Returns the linked clouds, their
+    stations and names, and the skipped files."""
+    kept, stations, names, skipped = [], [], [], []
+    for index, cloud in enumerate(clouds):
+        cloud = Path(cloud)
+        if ids is not None:
+            scan = ids[index]
+        else:
+            scan = cloud.name if id_slice is not None else cloud.stem
+        if id_slice is not None:
+            scan = scan[id_slice[0]:id_slice[1]]
+        if scan not in positions:
+            skipped.append(cloud.name)
+            continue
+        kept.append(cloud)
+        stations.append(positions[scan])
+        names.append(scan)
+    return kept, np.array(stations).reshape(-1, 3), names, skipped
