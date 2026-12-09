@@ -38,7 +38,7 @@ from .pulses import Pulses, _crs, _time_system, cloud_crs, is_local_geocentric
 from .resources import OutOfMemory, RunResources, available_memory, decoding_threads, raise_if_oom
 from . import ray_walk, time_windows
 from .window_input import ScanIndex
-from .window_jobs import execute, identify, lock_job
+from .window_jobs import execute, finished, identify, lock_job
 
 FILLED, EMPTY, OCCLUDED, UNOBSERVED = 1, 2, 3, 4  # OccPy's classes
 # Native grids, list conversion, NumPy counts and output windows all overlap
@@ -785,6 +785,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                                    pathset=pathset, stats=planning)
         planning.update(windows=len(layout), estimated_checkpoint_bytes=sum(12 * w.count_cells for w in layout))
     partition = planning.get("partition", "gps_time")
+    tile_numbers = planning.pop("tile_numbers", None)
     identity = identify(paths,
                         [str(copc.resolve()), str(cog.resolve()), voxel, source, quality, list(single_files),
                          [(w.lower, w.upper, [(s.start, s.stop) for s in w.bounds]) for w in layout],
@@ -825,11 +826,30 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                 tags["OCCLUSION_DELIVERED_MISS_MEDIAN_M"] = str(delivered_check["median_m"])
         specs = [(number, window.memory, (window.count_cells, 3), (window,)) for number, window in enumerate(layout)]
         specs.sort(key=lambda job: (-layout[job[0]].echoes, -job[1]))
+        context = (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset)
+        spilled = {}
+        if partition == "xy_tiles":
+            # Decode the cloud once and route each pulse to the tiles its ray can reach. Skip the pass when every
+            # tile is already counted (a resumed job whose spill was removed).
+            if any(finished(work, number, shape) is None for number, _, shape, _ in specs):
+                with _stage(resources, "spill pulses to tiles", children=True, scratch=work) as stage:
+                    spill_layout = time_windows.plan_spill(index, time_bounds, slots)
+                    spill_specs = sorted(((number, window.memory, (0, 3), (window,))
+                                          for number, window in enumerate(spill_layout)),
+                                         key=lambda job: -spill_layout[job[0]].echoes)
+                    (work / "spill").mkdir(exist_ok=True)
+                    spilled = execute(work / "spill", spill_specs, slots, time_windows.spill_window,
+                                      time_windows.init_spill,
+                                      (index, grid, time, xyz, work, single_files, time_bounds, pathset,
+                                       planning["tile_side_columns"], tile_numbers), stage)
+                    stage["windows"] = list(spilled.values())
+                    stage["bytes_written"] = sum(w["spill_bytes"] for w in spilled.values())
         with _stage(resources, "traversal", children=True, scratch=work) as stage:
-            windows = execute(work, specs, slots, time_windows.trace_window, time_windows.init_worker,
-                              (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset), stage)
+            trace = time_windows.trace_tile if partition == "xy_tiles" else time_windows.trace_window
+            windows = execute(work, specs, slots, trace, time_windows.init_worker, context, stage)
             stage["windows"] = [windows[i] | {"estimated_worker_bytes": w.memory} for i, w in enumerate(layout)]
             stage["bytes_written"] = sum(w["bytes_written"] for w in windows.values())
+        shutil.rmtree(work / "spill", ignore_errors=True)
         with TemporaryDirectory(dir=work, prefix="merge-") as folder, \
              TemporaryDirectory(prefix=".occlusion-", dir=cog.parent) as cog_folder:
             merge, staged_cog = Path(folder), Path(cog_folder) / "occlusion.tif"
@@ -858,7 +878,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         **({"ground_column_shares": ground_shares} if ground_shares is not None else {}),
         "ground_spikes_replaced": spikes,
         **{key: extent[key] for key in ("echoes_read", "echoes_outside_path")},
-        **{key: sum(w[key] for w in windows.values()) for key in
+        **{key: sum(w.get(key, 0) for w in [*windows.values(), *spilled.values()]) for key in
            ("traversed_pulses", "missing_returns", "recovered_echoes", "unpaired_echoes")},
         **products,
     }

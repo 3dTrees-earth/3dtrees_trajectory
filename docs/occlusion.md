@@ -72,12 +72,14 @@ subsequent reservations using each completed window's peak RSS. If a worker runs
 with code 127 so the scheduler or operator can retry it with more memory.
 
 GPS-time windows each cover most of the plot, so their counts repeat the grid once per window. When that
-total would exceed 8 GiB (fine voxels or large flights), the planner tiles the XY extent instead: each tile
-counts only its own columns (about 1 GiB of counts per tile, at least one tile per worker), reads only the
-blocks whose rays can reach it and skips rays that never pass over it. Rays still step through the whole grid,
-so counts, classes and products equal those of time windows byte for byte, and each pulse's statistics are
-counted once, by the tile holding its last echo. The debug report records the choice in
-`occlusion.time_windows` (`partition`: `gps_time` or `xy_tiles`).
+total would exceed 8 GiB (fine voxels or large flights), the job tiles the XY extent into square tiles of about
+1 GiB of counts each (at least one per worker). A spill pass decodes the cloud once in GPS-time windows, pairs
+pulses exactly as the time windows do and appends each pulse (float64 echo and sensor positions) to the spill
+file of every tile its ray can pass over. Each tile then traces only its own pulses and counts only its columns.
+Rays still step through the whole grid, so counts, classes and products equal those of time windows byte for
+byte, and each pulse's statistics are counted once, by the tile holding its last echo. The spill is removed once
+every tile is counted. The debug report records the choice in `occlusion.time_windows` (`partition`: `gps_time`
+or `xy_tiles`) and the spill size under the `spill pulses to tiles` stage.
 
 Workers merge counts and classify independent voxel blocks. The writer publishes COPC records and raster windows
 in grid order. Repeat the same command to resume an interrupted run and reuse finished windows. Keep the

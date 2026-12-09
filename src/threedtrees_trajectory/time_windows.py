@@ -103,7 +103,7 @@ def plan(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, paths
         stats["partition"] = "gps_time"
         return windows
     stats["partition"] = "xy_tiles"
-    return _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset)
+    return _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset, stats)
 
 
 # Time windows each cover most of the grid, so their counts repeat it once per window.
@@ -112,78 +112,252 @@ TILE_SWITCH_BYTES = int(float(os.environ.get("TRAJECTORY_OCCLUSION_TILE_SWITCH_G
 TILE_COUNT_BYTES = int(float(os.environ.get("TRAJECTORY_OCCLUSION_TILE_GIB", 1)) * GIB)  # count storage per tile
 
 
-def _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None):
-    """Tile the XY extent so each tile's counts fit TILE_COUNT_BYTES, with at least ``slots`` tiles.
+def _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None, stats=None):
+    """Square XY tiles whose counts fit about TILE_COUNT_BYTES, at least ``slots`` of them.
 
-    Each tile reads only the blocks whose rays can reach it and counts only its own columns. Rays still step
-    through the whole grid, so the counts equal those of whole-grid windows."""
+    A first pass decodes the cloud once and spills each pulse to every tile its ray can reach (``spill_window``);
+    each tile then traces only its own pulses (``trace_tile``). Rays still step through the whole grid, so the
+    counts equal those of whole-grid windows. Tiles without stored count cells are left out."""
     lower, upper = time_bounds
     first, stop = layer_ranges
-    cells = np.maximum(0, stop - first).astype(np.int64)
-    blocks = [(file, block) for file, file_blocks in enumerate(index.blocks) for block in file_blocks
-              if block.overlaps(lower, upper)]
-    if not blocks:
-        return []
-    reach = np.empty((len(blocks), 2, 2), np.int64)  # per block: column range in x and y its rays can touch
-    for number, (_, block) in enumerate(blocks):
-        low, high = _ray_bounds(block, lower, upper, grid, time, xyz, pathset)
-        reach[number, 0] = np.maximum(0, np.floor((low[:2] - grid.origin[:2]) / grid.voxel).astype(int) - 1)
-        reach[number, 1] = np.minimum(grid.shape[:2], np.floor((high[:2] - grid.origin[:2]) / grid.voxel).astype(int) + 2)
-    sizes = np.array([block.stop - block.start for _, block in blocks], np.int64)
-    files = len(index.blocks)
+    nx, ny = grid.shape[:2]
+    cells = np.maximum(0, stop - first)
+    occupied = cells[cells > 0]
+    depth = float(np.percentile(occupied, 95)) if occupied.size else 1.0
+    side = max(8, int(math.sqrt(TILE_COUNT_BYTES / COUNT_BYTES / depth)))
+    while side > 8 and -(-nx // side) * -(-ny // side) < slots:
+        side = max(8, side * 3 // 4)
+    tiles, numbers = [], np.full((-(-nx // side), -(-ny // side)), -1, np.int32)
+    for tx, x0 in enumerate(range(0, nx, side)):
+        column_cells = cells[x0:x0 + side].astype(np.int64)
+        for ty, y0 in enumerate(range(0, ny, side)):
+            count = int(column_cells[:, y0:y0 + side].sum())
+            if count:
+                numbers[tx, ty] = len(tiles)
+                bounds = (slice(x0, min(nx, x0 + side)), slice(y0, min(ny, y0 + side)), slice(0, grid.shape[2]))
+                tiles.append(TimeWindow(lower, upper, bounds, (), 0, count, True))
+    if len(tiles) >= MAX_WINDOWS:
+        raise ValueError("The occlusion tiles exceed the window limit. Increase --voxel or restrict the acquisition.")
+    if stats is not None:
+        stats.update(tile_side_columns=side, tile_numbers=numbers)
+    return tiles
 
-    def window(x0, x1, y0, y1, t0=lower, t1=upper):
-        hit = ((reach[:, 0, 0] < x1) & (reach[:, 1, 0] > x0) & (reach[:, 0, 1] < y1) & (reach[:, 1, 1] > y0))
-        chosen = [[] for _ in range(files)]
-        echoes = 0
-        for number in np.flatnonzero(hit):
-            file, block = blocks[number]
-            if block.overlaps(t0, t1):
-                chosen[file].append(block)
-                echoes += int(sizes[number])
-        bounds = (slice(x0, x1), slice(y0, y1), slice(0, grid.shape[2]))
-        return TimeWindow(t0, t1, bounds, tuple(map(tuple, chosen)), echoes, int(cells[x0:x1, y0:y1].sum()), True)
 
-    tiles = [window(0, grid.shape[0], 0, grid.shape[1])]
-    while True:
-        tiles.sort(key=lambda tile: tile.count_cells)
-        largest = tiles[-1]
-        if COUNT_BYTES * largest.count_cells <= TILE_COUNT_BYTES and len(tiles) >= slots:
-            break
-        xs, ys, _ = largest.bounds
-        if xs.stop - xs.start < 2 and ys.stop - ys.start < 2:
-            break
-        tiles.pop()
-        # Halve the longer side at its median count cell, so both halves carry similar memory.
-        if xs.stop - xs.start >= ys.stop - ys.start:
-            profile = cells[xs, ys].sum(axis=1)
-            cut = xs.start + int(np.clip(np.searchsorted(np.cumsum(profile), profile.sum() / 2), 1, len(profile) - 1))
-            parts = (window(xs.start, cut, ys.start, ys.stop), window(cut, xs.stop, ys.start, ys.stop))
-        else:
-            profile = cells[xs, ys].sum(axis=0)
-            cut = ys.start + int(np.clip(np.searchsorted(np.cumsum(profile), profile.sum() / 2), 1, len(profile) - 1))
-            parts = (window(xs.start, xs.stop, ys.start, cut), window(xs.start, xs.stop, cut, ys.stop))
-        tiles.extend(part for part in parts if part.echoes)
-        if len(tiles) >= MAX_WINDOWS:
-            raise ValueError("The occlusion tiles exceed the window limit. Increase --voxel or restrict the acquisition.")
-    # A tile with too many echoes for one worker is traced in consecutive GPS intervals over the same columns.
-    result = []
-    pending = tiles[::-1]
+SPILL_ECHOES = 200_000_000  # echoes per decoding window of the spill pass
+SPILL_FLUSH_BYTES = 8 * 2**20
+
+
+@dataclass(frozen=True)
+class SpillWindow:
+    lower: float
+    upper: float
+    blocks: tuple
+    echoes: int
+
+    @property
+    def memory(self):
+        return WORKING_BYTES + FRAGMENT_BYTES * self.echoes
+
+
+def plan_spill(index, time_bounds, slots):
+    """GPS-time windows that decode each block once for the tile spill."""
+    lower, upper = time_bounds
+    samples = [block.sample for blocks in index.blocks for block in blocks
+               if block.sample is not None and block.overlaps(lower, upper)]
+    total = sum(block.stop - block.start for blocks in index.blocks for block in blocks if block.overlaps(lower, upper))
+    count = max(slots, -(-total // SPILL_ECHOES))
+    if samples:
+        seconds = np.concatenate(samples)
+        seconds = seconds[(lower <= seconds) & (seconds < upper)]
+        cuts = np.quantile(seconds, np.arange(1, count) / count) if len(seconds) else []
+        edges = np.unique(np.r_[lower, cuts, upper])
+    else:
+        edges = np.unique(np.linspace(lower, upper, count + 1))
+    pending, windows = list(zip(edges[:-1], edges[1:]))[::-1], []
     while pending:
-        tile = pending.pop()
-        if tile.memory <= budget and tile.echoes <= TRACE_LIMIT:
-            result.append(tile)
+        t0, t1 = pending.pop()
+        files = tuple(tuple(block for block in blocks if block.overlaps(t0, t1)) for blocks in index.blocks)
+        echoes = sum(block.stop - block.start for blocks in files for block in blocks)
+        if not echoes:
             continue
-        middle = tile.lower / 2 + tile.upper / 2
-        if not tile.lower < middle < tile.upper or len(result) + len(pending) >= MAX_WINDOWS - 1:
-            raise ValueError("An occlusion tile exceeds the occlusion grid memory or native echo budget. "
-                             "Increase --voxel or --grid-memory-gib, or restrict the acquisition.")
-        xs, ys, _ = tile.bounds
-        for t0, t1 in ((tile.lower, middle), (middle, tile.upper)):
-            part = window(xs.start, xs.stop, ys.start, ys.stop, t0, t1)
-            if part.echoes:
-                pending.append(part)
-    return result
+        middle = t0 / 2 + t1 / 2
+        if echoes > TRACE_LIMIT and t0 < middle < t1:
+            pending.extend(((middle, t1), (t0, middle)))
+            continue
+        windows.append(SpillWindow(t0, t1, files, echoes))
+    return windows
+
+
+def init_spill(index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers):
+    global _SPILL
+    _SPILL = index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers
+
+
+def spill_folder(work, number):
+    return work / "spill" / f"w{number:05d}"
+
+
+def spill_window(number, window):
+    """Decode one GPS-time window and append its pulses to the spill file of every tile their rays can reach."""
+    index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers = _SPILL
+    start_wall, start_cpu = perf_counter(), process_time()
+    _reset_peak()
+    folder = spill_folder(work, number)
+    if folder.exists():
+        for stale in folder.iterdir():
+            stale.unlink()
+    folder.mkdir(parents=True, exist_ok=True)
+    sink = _TileSpill(grid, side, numbers, folder)
+    fed = _feed(window, sink, index, grid, time, xyz, single_files, coverage, pathset)
+    sink.close()
+    destination, marker = window_files(work / "spill", number)
+    np.save(destination, np.zeros((0, 3), np.uint32))
+    data = dict(window=number + 1, gps_from=window.lower, gps_until=window.upper, **fed,
+                spilled_pulses=sink.pulses, spilled_tile_pulses=sink.tile_pulses, spill_bytes=sink.bytes,
+                wall_seconds=perf_counter() - start_wall, cpu_seconds=process_time() - start_cpu,
+                peak_rss_bytes=_proc_rss('self', 'VmHWM') or _rss(), bytes_written=sink.bytes)
+    if pathset is None:
+        data.pop("unassigned_echoes")
+    atomic_json(marker, data)
+    return data
+
+
+class _TileSpill:
+    """Stand-in for a Walker: route each pulse to the tiles whose columns its ray can pass over."""
+
+    SINGLE, MULTI = 0, 1
+
+    def __init__(self, grid, side, numbers, folder):
+        self.lower = np.asarray(grid.origin, np.float64)
+        self.upper = self.lower + np.array(grid.shape) * grid.voxel
+        self.voxel, self.shape = grid.voxel, np.array(grid.shape[:2])
+        self.side, self.numbers, self.folder = side, numbers, folder
+        self.buffers, self.sizes = {}, {}
+        self.pulses = self.tile_pulses = self.bytes = 0
+
+    def add(self, coordinates, sensors, returns=None, pulses=None):
+        coords = np.column_stack(coordinates)
+        sensor = np.column_stack(tuple(sensors))
+        last = coords if pulses is None else coords[pulses[1:] - 1]
+        direction = last - sensor
+        direction[direction == 0.0] = np.finfo(np.float64).tiny  # as the walker does
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            a, b = (self.lower - sensor) / direction, (self.upper - sensor) / direction
+            enter = np.maximum(np.minimum(a, b).max(axis=1), 0.0)
+            leave = np.maximum(a, b).min(axis=1)
+        valid = np.isfinite(direction).all(axis=1) & np.isfinite(enter) & (enter <= leave)
+        self.pulses += len(sensor)
+        if not valid.any():
+            return
+        ids = np.flatnonzero(valid)
+        ends = (sensor[ids, None, :2] + np.stack((enter[ids], leave[ids]), axis=1)[:, :, None]
+                * direction[ids, None, :2])
+        low = np.floor((ends.min(axis=1) - self.lower[:2]) / self.voxel).astype(np.int64) - 1
+        high = np.floor((ends.max(axis=1) - self.lower[:2]) / self.voxel).astype(np.int64) + 1
+        np.clip(low, 0, self.shape - 1, out=low)
+        np.clip(high, 0, self.shape - 1, out=high)
+        t0, t1 = low // self.side, high // self.side
+        spans = t1 - t0 + 1
+        many = spans[:, 0] * spans[:, 1]
+        pulse = np.repeat(np.arange(len(ids)), many)
+        step = np.arange(len(pulse)) - np.repeat(np.cumsum(many) - many, many)
+        tx = t0[pulse, 0] + step // spans[pulse, 1]
+        ty = t0[pulse, 1] + step % spans[pulse, 1]
+        tile = self.numbers[tx, ty]
+        keep = tile >= 0
+        tile, pulse = tile[keep], ids[pulse[keep]]
+        self.tile_pulses += len(pulse)
+        order = np.argsort(tile, kind="stable")
+        tile, pulse = tile[order], pulse[order]
+        bounds = np.flatnonzero(np.r_[True, tile[1:] != tile[:-1], True])
+        sizes = None if pulses is None else np.diff(pulses)
+        for start, stop in zip(bounds[:-1], bounds[1:]):
+            chosen = pulse[start:stop]
+            if pulses is None:
+                chunk = (self.SINGLE, coords[chosen], sensor[chosen], None, None)
+            else:
+                counts = sizes[chosen]
+                echoes = np.repeat(pulses[chosen], counts) + (np.arange(int(counts.sum()))
+                                                               - np.repeat(np.cumsum(counts) - counts, counts))
+                chunk = (self.MULTI, coords[echoes], sensor[chosen], returns[echoes],
+                         np.r_[0, np.cumsum(counts)].astype(np.int32))
+            self._append(int(tile[start]), chunk)
+
+    def _append(self, tile, chunk):
+        self.buffers.setdefault(tile, []).append(chunk)
+        size = self.sizes.get(tile, 0) + sum(part.nbytes for part in chunk[1:] if part is not None)
+        self.sizes[tile] = size
+        if size >= SPILL_FLUSH_BYTES:
+            self._flush(tile)
+
+    def _flush(self, tile):
+        chunks = self.buffers.pop(tile, [])
+        self.sizes.pop(tile, None)
+        if not chunks:
+            return
+        with (self.folder / f"t{tile:05d}.bin").open("ab") as stream:
+            start = stream.seek(0, os.SEEK_END)
+            for kind, coords, sensor, returns, pulses in chunks:
+                np.array([kind, len(coords), len(sensor), 0], np.int64).tofile(stream)
+                np.ascontiguousarray(coords, np.float64).tofile(stream)
+                np.ascontiguousarray(sensor, np.float64).tofile(stream)
+                if kind == self.MULTI:
+                    np.ascontiguousarray(returns, np.uint8).tofile(stream)
+                    pulses.tofile(stream)
+            self.bytes += stream.tell() - start
+
+    def close(self):
+        for tile in list(self.buffers):
+            self._flush(tile)
+
+
+def _read_spill(path):
+    with path.open("rb") as stream:
+        while True:
+            header = np.fromfile(stream, np.int64, 4)
+            if len(header) < 4:
+                return
+            kind, echoes, pulses, _ = map(int, header)
+            coords = np.fromfile(stream, np.float64, 3 * echoes).reshape(echoes, 3)
+            sensor = np.fromfile(stream, np.float64, 3 * pulses).reshape(pulses, 3)
+            if kind == _TileSpill.MULTI:
+                returns = np.fromfile(stream, np.uint8, echoes)
+                bounds = np.fromfile(stream, np.int32, pulses + 1)
+            else:
+                returns = bounds = None
+            yield coords, sensor, returns, bounds
+
+
+def trace_tile(number, window):
+    """Trace the pulses spilled to one tile and count only its columns."""
+    index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset = _CONTEXT
+    start_wall, start_cpu = perf_counter(), process_time()
+    _reset_peak()
+    columns = Columns.from_bounds(window.bounds, *layer_ranges)
+    destination, marker = window_files(work, number)
+    pending = destination.with_suffix(".part")
+    counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
+    tracer = Walker(grid, columns, counts, owned=True)
+    spilled = read = 0
+    for path in sorted((work / "spill").glob(f"w*/t{number:05d}.bin")):
+        read += path.stat().st_size
+        for coords, sensor, returns, bounds in _read_spill(path):
+            tracer.add(coords.T, sensor.T, returns, bounds)
+            spilled += len(sensor)
+    traversed, missing = map(int, tracer.stats)
+    del tracer
+    counts.flush()
+    del counts
+    with pending.open("rb") as stream:
+        os.fsync(stream.fileno())
+    pending.replace(destination)
+    data = dict(window=number + 1, spilled_pulses=spilled, spill_bytes_read=read,
+                traversed_pulses=traversed, missing_returns=missing,
+                grid_shape=window.shape, grid_voxels=math.prod(window.shape), count_voxels=columns.cells,
+                wall_seconds=perf_counter() - start_wall, cpu_seconds=process_time() - start_cpu,
+                peak_rss_bytes=_proc_rss('self', 'VmHWM') or _rss(), bytes_written=destination.stat().st_blocks * 512)
+    atomic_json(marker, data)
+    return data
 
 
 def _plan_time(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None):
@@ -225,15 +399,40 @@ def init_worker(index, grid, time, xyz, work, single_files, layer_ranges, covera
 def trace_window(number, window):
     index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset = _CONTEXT
     start_wall, start_cpu = perf_counter(), process_time()
-    try:
-        Path("/proc/self/clear_refs").write_text("5", encoding="ascii")
-    except OSError:
-        pass
+    _reset_peak()
     columns = Columns.from_bounds(window.bounds, *layer_ranges)
     destination, marker = window_files(work, number)
     pending = destination.with_suffix(".part")
     counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
     tracer = Walker(grid, columns, counts, owned=window.owned)
+    fed = _feed(window, tracer, index, grid, time, xyz, single_files, coverage, pathset)
+    traversed, missing = map(int, tracer.stats)
+    del tracer
+    counts.flush()
+    del counts
+    with pending.open("rb") as stream:
+        os.fsync(stream.fileno())
+    pending.replace(destination)
+    data = dict(window=number + 1, gps_from=window.lower, gps_until=window.upper, **fed,
+                traversed_pulses=traversed, missing_returns=missing,
+                grid_shape=window.shape, grid_voxels=math.prod(window.shape), count_voxels=columns.cells,
+                wall_seconds=perf_counter() - start_wall, cpu_seconds=process_time() - start_cpu,
+                peak_rss_bytes=_proc_rss('self', 'VmHWM') or _rss(), bytes_written=destination.stat().st_blocks * 512)
+    if pathset is None:
+        data.pop("unassigned_echoes")
+    atomic_json(marker, data)
+    return data
+
+
+def _reset_peak():
+    try:
+        Path("/proc/self/clear_refs").write_text("5", encoding="ascii")
+    except OSError:
+        pass
+
+
+def _feed(window, tracer, index, grid, time, xyz, single_files, coverage, pathset):
+    """Pair the window's echoes into pulses and pass them to ``tracer.add`` (a Walker or a tile spill)."""
     decoded = recovered = unpaired = traced = unassigned = 0
     for file, blocks in enumerate(window.blocks):
         fragments = []
@@ -295,22 +494,8 @@ def trace_window(number, window):
             unpaired += len(records) - joined
             traced += joined - skipped_fragments
             del records
-    traversed, missing = map(int, tracer.stats)
-    del tracer
-    counts.flush()
-    del counts
-    with pending.open("rb") as stream:
-        os.fsync(stream.fileno())
-    pending.replace(destination)
-    data = dict(window=number + 1, gps_from=window.lower, gps_until=window.upper, points_read=decoded,
-                echoes_traced=traced, recovered_echoes=recovered, unpaired_echoes=unpaired,
-                traversed_pulses=traversed, missing_returns=missing,
-                **({"unassigned_echoes": unassigned} if pathset is not None else {}),
-                grid_shape=window.shape, grid_voxels=math.prod(window.shape), count_voxels=columns.cells,
-                wall_seconds=perf_counter() - start_wall, cpu_seconds=process_time() - start_cpu,
-                peak_rss_bytes=_proc_rss('self', 'VmHWM') or _rss(), bytes_written=destination.stat().st_blocks * 512)
-    atomic_json(marker, data)
-    return data
+    return dict(points_read=decoded, echoes_traced=traced, recovered_echoes=recovered, unpaired_echoes=unpaired,
+                unassigned_echoes=unassigned)
 
 
 def _sorted_fragments(records):

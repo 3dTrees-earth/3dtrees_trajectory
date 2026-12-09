@@ -404,10 +404,16 @@ def test_xy_tile_counts_match_whole_grid(tmp_path, monkeypatch, voxel):
     covered = np.zeros(grid.shape[:2], np.int32)
     for window in windows:
         covered[window.bounds[:2]] += 1
-        assert time_windows.COUNT_BYTES * window.count_cells <= 4096 or window.shape[:2] == (1, 1)
     assert covered.max() == 1  # every column is counted by one tile only
+    spills = time_windows.plan_spill(index, bounds, 3)
+    # Each block is decoded once, apart from blocks straddling a window boundary (51 records each here).
+    assert grid.points <= sum(window.echoes for window in spills) <= grid.points + 2 * 51 * len(spills)
+    time_windows.init_spill(index, grid, time, xyz, tmp_path, (), bounds, None,
+                            planning["tile_side_columns"], planning["tile_numbers"])
+    spilled = [time_windows.spill_window(number, window) for number, window in enumerate(spills)]
+    assert sum(window["points_read"] for window in spilled) == sum(window.echoes for window in spills)
     time_windows.init_worker(index, grid, time, xyz, tmp_path, (), layers, bounds)
-    stats = [time_windows.trace_window(number, window) for number, window in enumerate(windows)]
+    stats = [time_windows.trace_tile(number, window) for number, window in enumerate(windows)]
     block = tuple(slice(0, size) for size in grid.shape)
     (_, _, summed), = time_windows.summed_counts(tmp_path, windows, [block], layers)
     np.testing.assert_array_equal(summed, expected)
