@@ -402,7 +402,7 @@ def _occpy_surface(path: Path, grid: Grid) -> np.ndarray:
             handle.close()
     if data.shape != (ny, nx):
         raise TerrainError(f"{path.name} does not cover the occlusion grid ({nx} x {ny} columns) at {grid.voxel} m.")
-    return data.T.astype(np.float64)
+    return np.ascontiguousarray(data.T, dtype=np.float64)
 
 
 MEDIAN_CELL_M = 0.5  # finer voxels take the spike median on cells of about this size

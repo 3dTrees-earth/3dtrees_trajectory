@@ -497,3 +497,32 @@ def test_collinear_sensor_is_recorded_and_off_matches_default(tmp_path):
     default = occlusion.run([cloud], time, shifted, tmp_path / "d.copc.laz", tmp_path / "d.tif", voxel=1, threads=1)
     assert default["sensor_position"] == "path"  # auto applies only to a delivered path that misses
     assert default["voxels_ground_to_canopy"] == reports["off"]["voxels_ground_to_canopy"]
+
+
+@needs_untwine
+def test_dsm_top_and_occpy_column_band_run(tmp_path):
+    cloud = tmp_path / "flight.laz"
+    time, xyz = flight(cloud, seconds=2, rate=300)
+    grid, _ = occlusion._grid([cloud], 0.5)
+    nx, ny, _ = grid.shape
+    north = grid.origin[1] + ny * grid.voxel
+    transform = rasterio.transform.from_origin(grid.origin[0], north, grid.voxel, grid.voxel)
+    rasters = {}
+    for name, height in (("dtm", grid.origin[2] + 0.2), ("dsm", grid.origin[2] + 8.0)):
+        path = tmp_path / f"{name}.tif"
+        with rasterio.open(path, "w", driver="GTiff", width=nx, height=ny, count=1, dtype="float64",
+                           transform=transform, nodata=-9999) as raster:
+            raster.write(np.full((1, ny, nx), height))
+        rasters[name] = path
+    copc, cog = tmp_path / "o.copc.laz", tmp_path / "o.tif"
+    report = occlusion.run([cloud], time, xyz, copc, cog, voxel=0.5, threads=1, dtm=rasters["dtm"],
+                           dsm=rasters["dsm"], lower_threshold=1.0)
+    assert report["cog_bands"][-1] == "occluded_column_above_1m"
+    top_layer = int(np.floor(8.0 / 0.5)) - 1  # OccPy: up to, not including, the DSM voxel
+    points = laspy.read(copc)
+    layers = np.floor((np.asarray(points.z) - grid.origin[2]) / 0.5).astype(int)
+    assert layers.max() == top_layer
+    with rasterio.open(cog) as raster:
+        assert raster.tags()["OCCLUSION_TOP"] == "dsm"
+        band = raster.read(raster.count)
+        assert np.isfinite(band).all() and ((band >= 0) & (band <= 1)).all()
