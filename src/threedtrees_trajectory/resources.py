@@ -143,6 +143,7 @@ class RunResources:
         self.group = _cgroup()
         self.start_group_cpu = self._group_cpu()
         self.peak = 0
+        self.anon_peak = 0  # private memory (RssAnon) of the job and its workers: what the job really needs
         self.stages = []
 
     @contextmanager
@@ -157,17 +158,21 @@ class RunResources:
         child_peak_start = _rss(resource.RUSAGE_CHILDREN)
         child_peak = 0
         aggregate_peak = 0
+        anon_peak = _proc_rss("self", "RssAnon")
         scratch_peak = _allocated_bytes(scratch) if scratch is not None else 0
         stop = Event()
 
         def monitor_resources():
-            nonlocal child_peak, aggregate_peak, scratch_peak
+            nonlocal child_peak, aggregate_peak, scratch_peak, anon_peak
             tasks = Path("/proc/self/task")
             while not stop.is_set():
                 pids = set()
-                if children and tasks.is_dir():
+                if tasks.is_dir():
                     for task in tasks.iterdir():
                         pids.update(_read(task / "children").split())
+                anon_peak = max(anon_peak, _proc_rss("self", "RssAnon") + sum(_proc_rss(pid, "RssAnon") for pid in pids))
+                if not children:
+                    pids = set()
                 for pid in pids:
                     child_peak = max(child_peak, _proc_rss(pid, "VmHWM"))
                 if children:
@@ -177,7 +182,7 @@ class RunResources:
                     scratch_peak = max(scratch_peak, _allocated_bytes(scratch))
                 stop.wait(0.25 if scratch is not None else 0.1)
 
-        monitor = Thread(target=monitor_resources, daemon=True) if children or scratch is not None else None
+        monitor = Thread(target=monitor_resources, daemon=True)
         if monitor is not None:
             monitor.start()
         stage = {"name": name, "start_seconds": round(start_wall - self.start_wall, 6)}
@@ -192,6 +197,8 @@ class RunResources:
             if children and reaped_peak > child_peak_start:
                 child_peak = max(child_peak, reaped_peak)
             self.peak = max(self.peak, peak, child_peak)
+            self.anon_peak = max(self.anon_peak, anon_peak)
+            stage["peak_anon_bytes"] = anon_peak
             stage.update(wall_seconds=round(perf_counter() - start_wall, 6),
                          cpu_seconds=round(_cpu_seconds() - start_cpu, 6),
                          peak_rss_bytes=max(peak, child_peak), rss_scope="stage" if reset else "process-lifetime")
@@ -217,6 +224,7 @@ class RunResources:
             "wall_seconds": round(perf_counter() - self.start_wall, 6),
             "cpu_seconds": round(_cpu_seconds() - self.start_cpu, 6),
             "peak_rss_bytes": max(self.peak, _rss()),
+            "peak_anon_bytes": max(self.anon_peak, _proc_rss("self", "RssAnon")),
             "points_read": points_read,
             "decoding_threads": threads,
         }
