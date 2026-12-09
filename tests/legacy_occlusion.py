@@ -70,7 +70,7 @@ def _trace_file(path, tracer, grid, time, xyz, counters, traced_records):
         # OccPy normalises by the box size before flooring. Nudge exact faces
         # inward by a negligible fraction of a voxel so tiling and z cropping
         # use a consistent half-open lattice at representable coordinates.
-        coords = tuple(np.asarray(axis)[keep] + grid.voxel * 1e-7 for axis in (chunk.x, chunk.y, chunk.z))
+        coords = tuple(np.asarray(axis)[keep] for axis in (chunk.x, chunk.y, chunk.z))
         sensor = _positions(t, time, xyz)
         rn, nr = np.asarray(chunk.return_number)[keep], np.asarray(chunk.number_of_returns)[keep]
         single = (rn <= 1) & (nr <= 1)

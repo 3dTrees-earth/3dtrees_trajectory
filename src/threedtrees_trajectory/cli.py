@@ -122,6 +122,18 @@ def _run(argv, output_locks) -> int:
                              "whose median miss to the pulse lines exceeds 0.1 m (default)")
     parser.add_argument("--dtm", type=Path,
                         help="terrain raster in the cloud CRS for occlusion (nearest cell, lowest hits in gaps)")
+    parser.add_argument("--dsm", type=Path,
+                        help="surface raster in the cloud CRS as the occlusion canopy top (OccPy's DSM: each column "
+                             "up to, not including, the DSM voxel; highest hits in gaps)")
+    parser.add_argument("--occlusion-extent", type=float, nargs=6, metavar=("MINX", "MINY", "MINZ", "MAXX", "MAXY", "MAXZ"),
+                        help="occlusion grid extent (OccPy's plot_dim), maxima extended to whole voxels; "
+                             "default: the cloud's bounding box")
+    parser.add_argument("--occlusion-lower-threshold", type=float, metavar="M",
+                        help="add a COG band with OccPy's column occlusion fraction (OcclFrac2D): occluded over all "
+                             "voxels from ground + M metres to the canopy top")
+    parser.add_argument("--occlusion-cleanup-incomplete-pulses", action="store_true",
+                        help="renumber the returns of incomplete pulses and trace them (OccPy's "
+                             "cleanup_incomplete_pulses); by default they are left out")
     parser.add_argument("--voxel", default="0.5", help="occlusion voxel size and COG height-band step in metres (default 0.5)")
     parser.add_argument("--grid-memory-gib", type=float, default=16,
                         help="soft occlusion worker budget in GiB before further GPS-time splitting (default 16, maximum 64)")
@@ -144,7 +156,7 @@ def _run(argv, output_locks) -> int:
     oom = None
     try:
         clouds = [path.resolve() for path in args.clouds]
-        inputs = clouds + [path.resolve() for path in (*(args.trajectory or ()), args.dtm) if path is not None]
+        inputs = clouds + [path.resolve() for path in (*(args.trajectory or ()), args.dtm, args.dsm) if path is not None]
         resolved_products = tuple(path.resolve() for path in products)
         destinations = resolved_products
         if report_path is not None:
@@ -166,6 +178,14 @@ def _run(argv, output_locks) -> int:
             raise ValueError("--dtm requires --occlusion-copc and --occlusion-cog.")
         if args.occlusion_skip_empty and not occlusion_paths:
             raise ValueError("--occlusion-skip-empty requires --occlusion-copc and --occlusion-cog.")
+        occlusion_options = (("--dsm", args.dsm is not None), ("--occlusion-extent", args.occlusion_extent is not None),
+                             ("--occlusion-lower-threshold", args.occlusion_lower_threshold is not None),
+                             ("--occlusion-cleanup-incomplete-pulses", args.occlusion_cleanup_incomplete_pulses))
+        for option, given in occlusion_options:
+            if given and not occlusion_paths:
+                raise ValueError(f"{option} requires --occlusion-copc and --occlusion-cog.")
+        if args.occlusion_lower_threshold is not None and not args.occlusion_lower_threshold >= 0:
+            raise ValueError("--occlusion-lower-threshold must be zero or more metres.")
         try:
             voxel = float(args.voxel)
         except ValueError:
@@ -246,14 +266,15 @@ def _process(args, output_locks, resources, threads, error_message, products, re
                     output_locks.enter_context(lock_output(args.occlusion_copc.resolve()))
 
                     try:
-                            indexed_clouds = prepare_index(args.clouds, args.voxel)
+                            indexed_clouds = prepare_index(args.clouds, args.voxel, args.occlusion_extent)
                     except (OSError, ValueError, LaspyException, StructError, EOFError) as error:
                         raise_if_oom(error)
                         # Let the trajectory reader retain its own refusal codes and messages.
                         indexed_clouds = {"error": str(error)}
-                    if args.dtm is not None and isinstance(indexed_clouds, tuple) and not indexed_clouds[0].copc:
-                        with open_dtm(args.dtm, indexed_clouds[1]):
-                            pass
+                    for raster in (args.dtm, args.dsm):
+                        if raster is not None and isinstance(indexed_clouds, tuple) and not indexed_clouds[0].copc:
+                            with open_dtm(raster, indexed_clouds[1]):
+                                pass
                 scan_index = indexed_clouds[0] if isinstance(indexed_clouds, tuple) else None
                 all_pulses = not args.sample and args.output is not None
                 if all_pulses and args.trajectory is None:
@@ -528,6 +549,8 @@ def _occlusion(args, path_inputs, resources, info, threads, indexed_clouds, path
             delivered_check=check, threads=threads, prepared=indexed_clouds, single_files=info.single_return_files,
             budget=int(args.grid_memory_gib * 2**30), resources=resources, pathset=pathset,
             empty=not args.occlusion_skip_empty, collinear=args.occlusion_collinear_sensor,
+            plot_dim=args.occlusion_extent, dsm=args.dsm, lower_threshold=args.occlusion_lower_threshold,
+            cleanup_incomplete=args.occlusion_cleanup_incomplete_pulses,
         )
     except (occlusion.TerrainError, CheckpointStorageError):
         raise

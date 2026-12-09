@@ -60,6 +60,7 @@ class Grid:
     shape: tuple[int, int, int]
     voxel: float
     points: int = 0
+    bounded: bool = False  # an explicit extent: points outside it are left out of the column surfaces
 
 
 class PathCoverageError(ValueError):
@@ -217,7 +218,7 @@ def align_path_clock(time: np.ndarray, system: str, week: int | None, cloud_syst
                        "converted_share": round(share(converted, cloud_span), 4)}
 
 
-def _grid(paths: list[Path], voxel: float) -> tuple[Grid, str | None]:
+def _grid(paths: list[Path], voxel: float, extent=None) -> tuple[Grid, str | None]:
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
     system, crs = None, None
     point_count = 0
@@ -242,6 +243,14 @@ def _grid(paths: list[Path], voxel: float) -> tuple[Grid, str | None]:
     if not point_count:
         raise ValueError("The cloud has no points.")
     crs = cloud_crs(crs, lo, hi)
+    if extent is not None:
+        # OccPy's plot_dim: [minX, minY, minZ, maxX, maxY, maxZ], each axis extended to whole voxels
+        # (OccPy.align_plot_dim_to_voxel_size).
+        low, high = np.asarray(extent[:3], np.float64), np.asarray(extent[3:], np.float64)
+        if np.any(high <= low):
+            raise ValueError("The occlusion extent needs each maximum above its minimum.")
+        shape = tuple(int(math.ceil(float(n) - 1e-9)) for n in (high - low) / voxel)
+        return Grid(low, shape, voxel, point_count, bounded=True), crs.to_wkt() if crs else None
     lo = np.floor(lo / voxel) * voxel
     # Include returns at the maximum, even when it falls on a voxel face.
     shape = tuple(math.floor(float(n)) + 1 for n in np.round((hi - lo) / voxel, 9))
@@ -419,7 +428,7 @@ def _stage(resources, name, **kwargs):
     return resources.stage(name, **kwargs) if resources is not None else nullcontext({})
 
 
-def prepare_index(paths, voxel):
+def prepare_index(paths, voxel, extent=None):
     for path in paths:
         with open_cloud(path, read_evlrs=False) as reader:
             if is_copc(reader.header):
@@ -427,7 +436,7 @@ def prepare_index(paths, voxel):
                 index.copc = True
                 return index, None
     source_identity = _source_identity(paths)
-    grid, crs_wkt = _grid(paths, voxel)
+    grid, crs_wkt = _grid(paths, voxel, extent)
     nx, ny, nz = grid.shape
     if nx * ny * 96 > HARD_BUDGET - time_windows.WORKING_BYTES or nz > np.iinfo(np.int32).max:
         raise ValueError(f"The occlusion extent {grid.shape} exceeds the 64 GiB surface budget; "
@@ -605,7 +614,7 @@ def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
 
 
 def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt, tags, work, resources, slots,
-                    raster_columns, empty=False):
+                    raster_columns, empty=False, surface_columns=None, lower_threshold=None):
     import rasterio
     from rasterio.shutil import copy as copy_raster
     from rasterio.transform import from_origin
@@ -630,6 +639,10 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         raise TerrainError("Terrain elevations require too many COG height bands; increase --voxel.")
     names = [f"occluded_{i * grid.voxel:.12g}-{(i + 1) * grid.voxel:.12g}m" for i in range(n_bands)]
     names.append("unobserved_column")
+    if lower_threshold is not None:
+        # OccPy's OcclFrac2D: occluded voxels over all voxels from ground + lower_threshold up to the canopy top.
+        names.append(f"occluded_column_above_{float(lower_threshold):g}m")
+        skip_layers = math.ceil(float(lower_threshold) / grid.voxel)
     north = grid.origin[1] + ny * grid.voxel
     profile = dict(driver="GTiff", width=nx, height=ny, count=len(names), dtype="float32", nodata=np.nan,
                    transform=from_origin(grid.origin[0], north, grid.voxel, grid.voxel), crs=crs_wkt,
@@ -651,6 +664,7 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
     raster = work / "voxel_shares.tif"
     classes_total = np.zeros(5, np.int64)
     seen_total, hidden_total = np.zeros(n_bands, np.int64), np.zeros(n_bands, np.int64)
+    column_totals = [0, 0]  # occluded and all voxels above the lower threshold
 
     def classify_block(block):
         xs, ys, z = block
@@ -659,6 +673,8 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         local_top = np.where(hits.any(axis=2), z.stop - 1 - hits[:, :, ::-1].argmax(axis=2), -1)
         heights = (centres[z] - ground[xs, ys, None]).astype(np.float32)
         threshold = np.minimum(top[xs, ys], local_top)
+        if surface_columns is not None:
+            threshold = np.where(surface_columns[xs, ys], top[xs, ys], threshold)
         below_canopy = layers[z] <= threshold[:, :, None]
         # COPC uses float32 heights while the COG uses integer height bands.
         copc_inside = (heights >= 0) & below_canopy
@@ -670,6 +686,15 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         totals = np.bincount(classes[inside], minlength=5)
         points = _voxel_records(header, grid, (xs, ys), centres[z], heights, classes, copc_inside, counts, empty)
         shares, seen, hidden = _band_shares(classes, z.start, ground_block, inside, n_bands)
+        if lower_threshold is not None:
+            above = inside & (layers[z] >= ground_block[:, :, None] + skip_layers)
+            column = above.sum(axis=2)
+            hidden_column = (above & (classes == OCCLUDED)).sum(axis=2)
+            fraction = np.full(column.shape, np.nan, np.float32)
+            np.divide(hidden_column, column, out=fraction, where=column > 0)
+            shares = np.concatenate((shares, fraction.T[None, ::-1, :]))
+            column_totals[0] += int(hidden_column.sum())
+            column_totals[1] += int(column.sum())
         window = Window(xs.start, ny - ys.stop, xs.stop - xs.start, ys.stop - ys.start)
         return window, points, shares, totals, seen, hidden
 
@@ -726,6 +751,8 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         "cog_bands": names,
         "occluded_share_by_height_band": [int(hidden) / int(seen) if seen else None
                                           for seen, hidden in zip(seen_total, hidden_total)],
+        **({"occluded_share_above_lower_threshold": round(column_totals[0] / column_totals[1], 4)
+            if column_totals[1] else None} if lower_threshold is not None else {}),
         "copc_points": int(size),
     }
 
@@ -736,7 +763,8 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         path_method: str | None = None, path_quality: str | None = None, path_warnings=(),
         budget: int = DEFAULT_BUDGET, resources: RunResources | None = None,
         threads: int | None = None, prepared=None, single_files=(), pathset=None, empty: bool = True,
-        collinear: str = "auto") -> dict:
+        collinear: str = "auto", plot_dim=None, dsm: Path | None = None, lower_threshold: float | None = None,
+        cleanup_incomplete: bool = False) -> dict:
     """Trace disjoint GPS-time windows and sum the voxel counts before classification. ``pathset`` (several
     delivered paths, each pulse segment on its own path) replaces ``time`` and ``xyz``. ``empty=False`` leaves the
     empty (seen-through) voxels out of the COPC."""
@@ -758,7 +786,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
     slots = decoding_threads(threads)
     budget = min(budget, HARD_BUDGET)
     if prepared is None:
-        index, crs_wkt = prepare_index(paths, voxel)
+        index, crs_wkt = prepare_index(paths, voxel, plot_dim)
         if not index.copc:
             index.populate()
     else:
@@ -774,6 +802,18 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         terrain, terrain_warnings = _sample_dtm(dtm, full_grid, crs_wkt) if dtm is not None else (None, [])
         raster_columns = np.isfinite(terrain) if terrain is not None else None
         terrain_digest = hashlib.sha256(terrain).hexdigest() if terrain is not None else None
+        surface_columns, surface_digest = None, None
+        if dsm is not None:
+            # OccPy's normalize_occlusion_output with a DSM: each column runs up to, not including, the voxel
+            # holding the DSM height. Columns without DSM keep their highest hit.
+            surface, surface_warnings = _sample_dtm(dsm, full_grid, crs_wkt)
+            terrain_warnings = [*terrain_warnings, *(w.replace("using lowest hits", "using highest hits")
+                                                     for w in surface_warnings)]
+            surface_columns = np.isfinite(surface)
+            surface_digest = hashlib.sha256(surface).hexdigest()
+            dsm_top = np.floor((surface - full_grid.origin[2]) / full_grid.voxel) - 1
+            high = np.where(surface_columns, np.clip(dsm_top, -1, full_grid.shape[2] - 1), high).astype(np.int32)
+            del surface, dsm_top
         grid, top, ground, spikes = _crop(full_grid, low, high, terrain, raster_columns)
         del terrain
         del low, high
@@ -796,6 +836,9 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
     identity = identify(paths,
                         [str(copc.resolve()), str(cog.resolve()), voxel, source, quality, list(single_files),
                          *(["collinear"] if collinear_on else []),
+                         *([["extent", *map(float, plot_dim)]] if plot_dim is not None else []),
+                         *([["dsm", surface_digest]] if surface_digest is not None else []),
+                         *(["cleanup_incomplete"] if cleanup_incomplete else []),
                          [(w.lower, w.upper, [(s.start, s.stop) for s in w.bounds]) for w in layout],
                          *([terrain_digest] if terrain_digest is not None else []),
                          *([pathset.digest()] if pathset is not None else [])], time, xyz)
@@ -808,6 +851,14 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                     OCCLUSION_COPC_EMPTY=str(empty).lower(),
                     OCCLUSION_PATH_METHOD=path_method or source, OCCLUSION_QUALITY=quality or path_quality or "unavailable",
                     OCCLUSION_SENSOR="collinear" if collinear_on else "path")
+        if plot_dim is not None:
+            tags["OCCLUSION_EXTENT"] = json.dumps([float(v) for v in plot_dim])
+        if dsm is not None:
+            tags["OCCLUSION_TOP"] = "dsm" if surface_columns.all() else "dsm+highest_hit"
+        if lower_threshold is not None:
+            tags["OCCLUSION_LOWER_THRESHOLD_M"] = str(float(lower_threshold))
+        if cleanup_incomplete:
+            tags["OCCLUSION_INCOMPLETE_PULSES"] = "cleaned_up"
         if ground_source == "dtm+lowest_hit":
             tags["OCCLUSION_GROUND_DTM_SHARE"] = str(ground_shares["dtm"])
             tags["OCCLUSION_GROUND_LOWEST_HIT_SHARE"] = str(ground_shares["lowest_hit"])
@@ -835,7 +886,9 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                 tags["OCCLUSION_DELIVERED_MISS_MEDIAN_M"] = str(delivered_check["median_m"])
         specs = [(number, window.memory, (window.count_cells, 3), (window,)) for number, window in enumerate(layout)]
         specs.sort(key=lambda job: (-layout[job[0]].echoes, -job[1]))
-        context = (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset, collinear_on)
+        walk_offset = int(round((grid.origin[2] - full_grid.origin[2]) / grid.voxel))
+        context = (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset, collinear_on,
+                   cleanup_incomplete, (full_grid, walk_offset))
         spilled = {}
         if partition == "xy_tiles":
             # Decode the cloud once and route each pulse to the tiles its ray can reach. Skip the pass when every
@@ -850,7 +903,8 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                     spilled = execute(work / "spill", spill_specs, slots, time_windows.spill_window,
                                       time_windows.init_spill,
                                       (index, grid, time, xyz, work, single_files, time_bounds, pathset,
-                                       planning["tile_side_columns"], tile_numbers, collinear_on), stage)
+                                       planning["tile_side_columns"], tile_numbers, collinear_on,
+                                       cleanup_incomplete), stage)
                     stage["windows"] = list(spilled.values())
                     stage["bytes_written"] = sum(w["spill_bytes"] for w in spilled.values())
         with _stage(resources, "traversal", children=True, scratch=work) as stage:
@@ -864,7 +918,8 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             merge, staged_cog = Path(folder), Path(cog_folder) / "occlusion.tif"
             staged_copc = merge / "voxels.copc.laz"
             products = _write_products(grid, layout, layer_ranges, top, ground, staged_copc, staged_cog,
-                                       crs_wkt, tags, merge, resources, slots, raster_columns, empty)
+                                       crs_wkt, tags, merge, resources, slots, raster_columns, empty,
+                                       surface_columns, lower_threshold)
             _validate_source(index)
             os.replace(staged_copc, copc)
             os.replace(staged_cog, cog)

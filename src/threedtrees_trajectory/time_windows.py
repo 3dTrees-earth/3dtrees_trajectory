@@ -122,10 +122,12 @@ def _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges
     first, stop = layer_ranges
     nx, ny = grid.shape[:2]
     cells = np.maximum(0, stop - first)
-    occupied = cells[cells > 0]
-    depth = float(np.percentile(occupied, 95)) if occupied.size else 1.0
-    side = max(8, int(math.sqrt(TILE_COUNT_BYTES / COUNT_BYTES / depth)))
-    while side > 8 and -(-nx // side) * -(-ny // side) < slots:
+    # As few tiles as the count budget allows (each tile re-steps rays crossing its edge and adds a product
+    # window), but at least one per worker. Sparse plots get larger tiles.
+    total = COUNT_BYTES * int(cells.sum(dtype=np.int64))
+    wanted = max(slots, -(-total // TILE_COUNT_BYTES))
+    side = max(8, math.ceil(math.sqrt(nx * ny / wanted)))
+    while side > 8 and int(np.count_nonzero(_tile_sums(cells, side))) < min(wanted, slots):
         side = max(8, side * 3 // 4)
     tiles, numbers = [], np.full((-(-nx // side), -(-ny // side)), -1, np.int32)
     for tx, x0 in enumerate(range(0, nx, side)):
@@ -141,6 +143,12 @@ def _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges
     if stats is not None:
         stats.update(tile_side_columns=side, tile_numbers=numbers)
     return tiles
+
+
+def _tile_sums(cells, side):
+    nx, ny = cells.shape
+    return np.add.reduceat(np.add.reduceat(cells.astype(np.int64), np.arange(0, nx, side), axis=0),
+                           np.arange(0, ny, side), axis=1)
 
 
 SPILL_ECHOES = 200_000_000  # echoes per decoding window of the spill pass
@@ -188,10 +196,11 @@ def plan_spill(index, time_bounds, slots):
     return windows
 
 
-def init_spill(index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers, collinear=False):
-    global _SPILL, _COLLINEAR
+def init_spill(index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers, collinear=False,
+               cleanup=False):
+    global _SPILL, _COLLINEAR, _CLEANUP
     _SPILL = index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers
-    _COLLINEAR = collinear
+    _COLLINEAR, _CLEANUP = collinear, cleanup
 
 
 def spill_folder(work, number):
@@ -338,7 +347,7 @@ def trace_tile(number, window):
     destination, marker = window_files(work, number)
     pending = destination.with_suffix(".part")
     counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
-    tracer = Walker(grid, columns, counts, owned=True)
+    tracer = _walker(grid, columns, counts, True)
     spilled = read = 0
     for path in sorted((work / "spill").glob(f"w*/t{number:05d}.bin")):
         read += path.stat().st_size
@@ -392,13 +401,26 @@ def _plan_time(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges,
     return windows
 
 
-def init_worker(index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset=None, collinear=False):
-    global _CONTEXT, _COLLINEAR
+def init_worker(index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset=None, collinear=False,
+                cleanup=False, walk=None):
+    """``walk``: (full grid, z offset of ``grid`` in it). Rays step on the uncropped grid, as OccPy steps on its
+    whole plot, so voxel faces and ties do not depend on the vertical crop; counts stay in ``grid``'s layers."""
+    global _CONTEXT, _COLLINEAR, _CLEANUP, _WALK
     _CONTEXT = index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset
-    _COLLINEAR = collinear
+    _COLLINEAR, _CLEANUP, _WALK = collinear, cleanup, walk
 
 
 _COLLINEAR = False
+_CLEANUP = False
+_WALK = None
+
+
+def _walker(grid, columns, counts, owned):
+    if _WALK is None:
+        return Walker(grid, columns, counts, owned=owned)
+    full, offset = _WALK
+    shifted = Columns(columns.rectangle, np.ascontiguousarray(columns.first + offset, dtype=np.int32), columns.offsets)
+    return Walker(full, shifted, counts, owned=owned)
 
 
 def trace_window(number, window):
@@ -409,7 +431,7 @@ def trace_window(number, window):
     destination, marker = window_files(work, number)
     pending = destination.with_suffix(".part")
     counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
-    tracer = Walker(grid, columns, counts, owned=window.owned)
+    tracer = _walker(grid, columns, counts, window.owned)
     fed = _feed(window, tracer, index, grid, time, xyz, single_files, coverage, pathset)
     traversed, missing = map(int, tracer.stats)
     del tracer
@@ -460,7 +482,7 @@ def _feed(window, tracer, index, grid, time, xyz, single_files, coverage, pathse
                 single &= which >= 0
             if single.any():
                 seconds = t[single]
-                coords = [axis[single] * scale + offset + grid.voxel * 1e-7 for axis, scale, offset in
+                coords = [axis[single] * scale + offset for axis, scale, offset in
                           zip((chunk.X, chunk.Y, chunk.Z), scales, offsets)]
                 tracer.add(coords, _positions(seconds, time, xyz) if pathset is None
                            else pathset.positions(seconds, which[single]))
@@ -488,6 +510,8 @@ def _feed(window, tracer, index, grid, time, xyz, single_files, coverage, pathse
             joined = skipped_fragments = 0
             for batch in _sorted_fragments(records):
                 sizes, complete = group_multi(batch, acquisition_order=False)
+                if _CLEANUP and not complete.all():
+                    batch, sizes, complete = cleanup_incomplete(batch, sizes, complete)
                 if complete.any():
                     paired = np.repeat(complete, sizes)
                     done, skipped = _trace_multi(tracer, batch[paired], sizes[complete], scales, offsets, grid.voxel,
@@ -547,7 +571,7 @@ def _trace_multi(tracer, records, sizes, scales, offsets, voxel, time, xyz, path
             records, sizes, which = records[np.repeat(keep, sizes)], sizes[keep], which[keep]
         if not len(sizes):
             return 0, skipped
-    points = [records[axis] * scale + offset + voxel * 1e-7
+    points = [records[axis] * scale + offset
               for axis, scale, offset in zip(("x", "y", "z"), scales, offsets)]
     pulses = np.r_[0, np.cumsum(sizes, dtype=np.int32)].astype(np.int32, copy=False)
     rn = records["returns"] & 15
@@ -557,6 +581,25 @@ def _trace_multi(tracer, records, sizes, scales, offsets, voxel, time, xyz, path
         sensors = collinear_sensors(points, tuple(sensors), rn, sizes)
     tracer.add(points, sensors, rn, pulses)
     return int(sizes.sum()), skipped
+
+
+def cleanup_incomplete(batch, sizes, complete):
+    """OccPy's cleanup_incomplete_pulses (Pulse::cleanupPulse, OccPy 0.3.0, MIT, Daniel Kukenbrink): renumber an
+    incomplete pulse's echoes 1..k in return-number order (a repeated return number keeps its first echo) and
+    declare k returns. ``batch`` is ordered by time, source, channel and return number, as _sorted_fragments
+    yields it."""
+    group = np.repeat(np.arange(len(sizes)), sizes)
+    rn = batch["returns"] & 15
+    repeated = np.r_[False, (group[1:] == group[:-1]) & (rn[1:] == rn[:-1])] & ~complete[group]
+    batch, group = batch[~repeated], group[~repeated]
+    sizes = np.bincount(group, minlength=len(sizes))
+    starts = np.cumsum(sizes) - sizes
+    rank = (np.arange(len(batch)) - np.repeat(starts, sizes) + 1).astype(np.uint8)
+    fixed = ~complete[group]
+    batch = batch.copy()
+    batch["returns"][fixed] = rank[fixed] | (sizes[group[fixed]].astype(np.uint8) << 4)
+    keep = sizes > 0
+    return batch, sizes[keep], np.ones(int(keep.sum()), bool)
 
 
 def collinear_sensors(points, sensors, rn, sizes):

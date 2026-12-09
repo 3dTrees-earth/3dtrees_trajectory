@@ -138,6 +138,13 @@ def _surface_summary(chunk, grid):
     x, y, z = [np.floor((axis * scale + offset - origin) / grid.voxel + 1e-8).astype(np.int64)
                for axis, scale, offset, origin in zip((chunk.X, chunk.Y, chunk.Z),
                                                       chunk.scales, chunk.offsets, grid.origin)]
+    if getattr(grid, "bounded", False):
+        inside = (x >= 0) & (x < nx) & (y >= 0) & (y < ny) & (z >= 0) & (z < nz)
+        if not inside.all():
+            x, y, z = x[inside], y[inside], z[inside]
+        if not len(x):
+            empty = np.empty(0, np.int64)
+            return empty, empty.astype(np.int32), empty.astype(np.int32)
     for axis, maximum in zip((x, y, z), (nx, ny, nz)):
         np.clip(axis, 0, maximum - 1, out=axis)
     x0, y0 = int(x.min()), int(y.min())

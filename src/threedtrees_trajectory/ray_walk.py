@@ -53,7 +53,7 @@ class Columns:
 
 
 def layers(grid, top, ground):
-    """Keep the band from the ground to the highest raw echo plus its possible face nudge."""
+    """Keep the band from one layer below the ground to one layer above the highest raw echo."""
     nz = grid.shape[2]
     first = np.floor((ground - grid.origin[2]) / grid.voxel) - 1
     first = np.clip(first, 0, nz).astype(np.int32)
