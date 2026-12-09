@@ -47,7 +47,7 @@ GIB = 2**30
 DEFAULT_BUDGET = 16 * GIB
 HARD_BUDGET = 64 * GIB
 WINDOW = 128  # XY block size for deriving and writing the products
-BLOCK_BYTES = 512 * 2**20  # working memory of one product-classifying thread
+BLOCK_BYTES = 4 * 2**30  # working memory of one product-classifying thread (smaller blocks cost time)
 SPIKE_M = 2.0  # a lowest-hit ground this far above its neighbourhood is vegetation, not ground
 SPIKE_WINDOW_M = 5.0
 TIME_MARGIN = 1.0  # seconds a pulse may lie outside the trajectory's span
@@ -724,7 +724,7 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
     cache_mib = 512 if wide_raster else 128
     cog_threads = min(slots, 4) if wide_raster else 1
     # Each classifying thread holds one block of counts, classes and masks (about 72 bytes per voxel). Tall grids
-    # at fine voxels get narrower blocks, so the threads stay within BLOCK_BYTES each (128 columns at 0.5 m).
+    # get narrower blocks only above BLOCK_BYTES per thread; 128 columns otherwise (2014 at 0.1 m: 2.3 GB).
     side = WINDOW
     while side > 16 and side**2 * (72 * nz + 4 * len(names)) > BLOCK_BYTES:
         side //= 2
