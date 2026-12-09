@@ -586,6 +586,7 @@ def _ordered_blocks(blocks, classify_block, workers):
 
 
 COG_BLOCK = 512
+RAW_INTERMEDIATE_BYTES = 8 * GIB  # larger band intermediates are written DEFLATE-compressed
 
 
 def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
@@ -640,8 +641,9 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         # the other bands of the same intermediate tile.
         profile["interleave"] = "band"
         # The COG writer compresses the final tiles. Skip the intermediate
-        # compression pass when the uncompressed raster fits on scratch.
-        if nx * ny * len(names) * 4 < shutil.disk_usage(work).free // 2:
+        # compression pass when the uncompressed raster is small; at 0.1 m it
+        # reaches hundreds of GB (2014: 21 GB, compressed final COG 2.3 GB).
+        if nx * ny * len(names) * 4 < min(shutil.disk_usage(work).free // 2, RAW_INTERMEDIATE_BYTES):
             profile.update(compress="NONE", predictor=1)
     cache_mib = 512 if wide_raster else 128
     cog_threads = min(slots, 4) if wide_raster else 1
