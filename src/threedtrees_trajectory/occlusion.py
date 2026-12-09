@@ -26,7 +26,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from struct import pack
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 import laspy
 import numpy as np
@@ -500,10 +500,15 @@ def _index_copc(flat: Path, copc: Path, size: int, work: Path, *, tags: dict[str
     if not size:
         copc.write_bytes(b"")
         return
-    env = dict(os.environ, PROJ_DATA=str(Path(UNTWINE).parents[1] / "share" / "proj"), TMPDIR=str(work))
+    # Untwine leaves its spatial bins (about 3x the voxel LAS) behind; keep them in a folder removed right after.
+    temp = Path(mkdtemp(prefix="untwine-", dir=work))
+    env = dict(os.environ, PROJ_DATA=str(Path(UNTWINE).parents[1] / "share" / "proj"), TMPDIR=str(temp))
     env.pop("PROJ_LIB", None)
-    done = subprocess.run([UNTWINE, "--files", str(flat), "--output_dir", str(copc), "--temp_dir", str(work)],
-                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        done = subprocess.run([UNTWINE, "--files", str(flat), "--output_dir", str(copc), "--temp_dir", str(temp)],
+                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
     if done.returncode != 0 or not copc.is_file():
         if done.returncode in (-signal.SIGKILL, 128 + signal.SIGKILL):
             raise OutOfMemory("The Untwine COPC writer was killed (SIGKILL).")
@@ -578,6 +583,24 @@ def _ordered_blocks(blocks, classify_block, workers):
             if (block := next(blocks, None)) is not None:
                 pending.append(pool.submit(classify_block, block))
             yield product
+
+
+COG_BLOCK = 512
+
+
+def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
+    """Add the overview levels the COG driver would create (halving until both sides fit one block). Average
+    resampling keeps the occluded shares within 0-1 and skips NaN; the driver's default (cubic) overshot."""
+    import rasterio
+    from rasterio.enums import Resampling
+
+    with rasterio.Env(GDAL_NUM_THREADS=str(threads)), rasterio.open(raster, "r+") as data:
+        factors, factor = [], 1
+        while -(-data.width // factor) > block or -(-data.height // factor) > block:
+            factor *= 2
+            factors.append(factor)
+        if factors:
+            data.build_overviews(factors, Resampling.average)
 
 
 def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt, tags, work, resources, slots,
@@ -677,11 +700,19 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
             stage["bytes_read"] = flat.stat().st_size
             _index_copc(flat, copc, size, work, tags=tags)
             stage["bytes_written"] = copc.stat().st_size
+        flat.unlink()  # the COG write needs only the raster; free the uncompressed voxel LAS first
         with _stage(resources, "COG write", scratch=work.parent) as stage:
             stage["bytes_read"] = raster.stat().st_size
             stage.update(threads=cog_threads, bands=len(names))
-            copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=512,
-                        BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads))
+            overviews = {}
+            if wide_raster:
+                # The COG driver builds overviews from the full-resolution tiles band by band, which dominates
+                # wide rasters (2014 at 0.1 m: 47 of 54 min). Building the levels on the intermediate first is
+                # about 3.5x faster; the copy then reuses them.
+                _build_cog_overviews(raster, COG_BLOCK, cog_threads)
+                overviews["OVERVIEWS"] = "FORCE_USE_EXISTING"
+            copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=COG_BLOCK,
+                        BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads), **overviews)
             stage["bytes_written"] = cog.stat().st_size
     stats = {name: int(classes_total[code]) for name, code in
              (("filled", FILLED), ("empty", EMPTY), ("occluded", OCCLUDED), ("unobserved", UNOBSERVED))}
