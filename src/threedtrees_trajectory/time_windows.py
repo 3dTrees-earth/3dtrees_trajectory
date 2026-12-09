@@ -188,9 +188,10 @@ def plan_spill(index, time_bounds, slots):
     return windows
 
 
-def init_spill(index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers):
-    global _SPILL
+def init_spill(index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers, collinear=False):
+    global _SPILL, _COLLINEAR
     _SPILL = index, grid, time, xyz, work, single_files, coverage, pathset, side, numbers
+    _COLLINEAR = collinear
 
 
 def spill_folder(work, number):
@@ -391,9 +392,13 @@ def _plan_time(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges,
     return windows
 
 
-def init_worker(index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset=None):
-    global _CONTEXT
+def init_worker(index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset=None, collinear=False):
+    global _CONTEXT, _COLLINEAR
     _CONTEXT = index, grid, time, xyz, work, single_files, layer_ranges, coverage, pathset
+    _COLLINEAR = collinear
+
+
+_COLLINEAR = False
 
 
 def trace_window(number, window):
@@ -547,8 +552,35 @@ def _trace_multi(tracer, records, sizes, scales, offsets, voxel, time, xyz, path
     pulses = np.r_[0, np.cumsum(sizes, dtype=np.int32)].astype(np.int32, copy=False)
     rn = records["returns"] & 15
     seconds = records["time"][pulses[:-1]]
-    tracer.add(points, _positions(seconds, time, xyz) if pathset is None else pathset.positions(seconds, which), rn, pulses)
+    sensors = _positions(seconds, time, xyz) if pathset is None else pathset.positions(seconds, which)
+    if _COLLINEAR:
+        sensors = collinear_sensors(points, tuple(sensors), rn, sizes)
+    tracer.add(points, sensors, rn, pulses)
     return int(sizes.sum()), skipped
+
+
+def collinear_sensors(points, sensors, rn, sizes):
+    """OccPy's Pulse::moveSensorPosToLine (OccPy 0.3.0, MIT, Daniel Kukenbrink): project each pulse's sensor
+    position onto the line through its first and last return, in OccPy's order of operations. A pulse whose first
+    and last return coincide keeps its position (OccPy would divide by zero)."""
+    pulse = np.repeat(np.arange(len(sizes)), sizes)
+    first = np.empty(len(sizes), np.int64)
+    last = np.empty(len(sizes), np.int64)
+    first[pulse[rn == 1]] = np.flatnonzero(rn == 1)
+    is_last = rn == sizes[pulse]
+    last[pulse[is_last]] = np.flatnonzero(is_last)
+    e1 = [axis[first] for axis in points]
+    direction = [axis[last] - start for axis, start in zip(points, e1)]
+    dot = 0.0
+    magnitude = 0.0
+    for sensor, start, step in zip(sensors, e1, direction):
+        dot = dot + (sensor - start) * step
+    for step in direction:
+        magnitude = magnitude + step * step
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = dot / magnitude
+    keep = magnitude > 0
+    return tuple(np.where(keep, start + t * step, sensor) for sensor, start, step in zip(sensors, e1, direction))
 
 
 def count_blocks(work, windows, layer_ranges):

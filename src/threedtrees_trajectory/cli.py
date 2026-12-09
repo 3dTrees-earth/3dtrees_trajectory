@@ -116,6 +116,10 @@ def _run(argv, output_locks) -> int:
     parser.add_argument("--occlusion-skip-empty", action="store_true",
                         help="leave empty (seen-through) voxels out of the occlusion COPC, which is then about 2.5x "
                              "smaller; by default the COPC holds every class")
+    parser.add_argument("--occlusion-collinear-sensor", choices=("auto", "on", "off"), default="auto",
+                        help="move each multi-return pulse's sensor position onto the line through its first and "
+                             "last return (OccPy's move_senspos_to_collinearity). auto: only for a delivered path "
+                             "whose median miss to the pulse lines exceeds 0.1 m (default)")
     parser.add_argument("--dtm", type=Path,
                         help="terrain raster in the cloud CRS for occlusion (nearest cell, lowest hits in gaps)")
     parser.add_argument("--voxel", default="0.5", help="occlusion voxel size and COG height-band step in metres (default 0.5)")
@@ -523,7 +527,7 @@ def _occlusion(args, path_inputs, resources, info, threads, indexed_clouds, path
             path_method=method, path_quality=path_quality, path_warnings=path_warnings,
             delivered_check=check, threads=threads, prepared=indexed_clouds, single_files=info.single_return_files,
             budget=int(args.grid_memory_gib * 2**30), resources=resources, pathset=pathset,
-            empty=not args.occlusion_skip_empty,
+            empty=not args.occlusion_skip_empty, collinear=args.occlusion_collinear_sensor,
         )
     except (occlusion.TerrainError, CheckpointStorageError):
         raise

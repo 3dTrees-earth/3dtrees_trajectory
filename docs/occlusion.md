@@ -87,6 +87,15 @@ in grid order. Repeat the same command to resume an interrupted run and reuse fi
 from exhausted storage reports exit code 2.
 A merged COPC can supply the trajectory estimate. For occlusion, supply the standardized LAS/LAZ collection.
 
+`--occlusion-collinear-sensor` (auto, on, off) mirrors OccPy's `move_senspos_to_collinearity`
+(`Pulse::moveSensorPosToLine`, OccPy 0.3.0): each complete multi-return pulse's sensor position is projected onto
+the line through its first and last return; single returns keep the path position. OccPy leaves it off and
+recommends it when returns are missed; `auto` (default) applies it to a delivered path whose median miss to the
+pulse lines exceeds 0.1 m, typically a GNSS/IMU path without the scanner lever arm. On dataset 1925 (0.248 m
+forward lever arm) it raises the occluded share from 0.15 % to 3.07 % at 0.5 m and from 6.3 % to 22.4 % at
+0.1 m, agreeing voxel-wise with OccPy run with the option (99.998 % and 99.98 %). Products record
+`OCCLUSION_SENSOR` (`path` or `collinear`).
+
 The delivered path is used for every occlusion ray when supplied. `OCCLUSION_DELIVERED_MISS_FLAG` records whether
 the median perpendicular distance from that path to usable pulse lines exceeds 0.1 m. Its values are `true`,
 `false`, and `unavailable` when there are no usable lines. A CSV produced in the same run records the result

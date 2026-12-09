@@ -735,10 +735,17 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         dtm: Path | None = None, quality: str | None = None, delivered_check: dict | None = None,
         path_method: str | None = None, path_quality: str | None = None, path_warnings=(),
         budget: int = DEFAULT_BUDGET, resources: RunResources | None = None,
-        threads: int | None = None, prepared=None, single_files=(), pathset=None, empty: bool = True) -> dict:
+        threads: int | None = None, prepared=None, single_files=(), pathset=None, empty: bool = True,
+        collinear: str = "auto") -> dict:
     """Trace disjoint GPS-time windows and sum the voxel counts before classification. ``pathset`` (several
     delivered paths, each pulse segment on its own path) replaces ``time`` and ``xyz``. ``empty=False`` leaves the
     empty (seen-through) voxels out of the COPC."""
+    if collinear not in ("auto", "on", "off"):
+        raise ValueError("collinear must be auto, on or off")
+    # OccPy's move_senspos_to_collinearity: auto applies it where OccPy's missed-return warning would recommend it,
+    # a delivered path that misses the pulse lines (median above 0.1 m).
+    collinear_on = collinear == "on" or (collinear == "auto" and bool(delivered_check)
+                                         and bool(delivered_check.get("threshold_exceeded")))
     if pathset is None:
         validate_trajectory(time, xyz)
         span = time[0], time[-1]
@@ -788,6 +795,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
     tile_numbers = planning.pop("tile_numbers", None)
     identity = identify(paths,
                         [str(copc.resolve()), str(cog.resolve()), voxel, source, quality, list(single_files),
+                         *(["collinear"] if collinear_on else []),
                          [(w.lower, w.upper, [(s.start, s.stop) for s in w.bounds]) for w in layout],
                          *([terrain_digest] if terrain_digest is not None else []),
                          *([pathset.digest()] if pathset is not None else [])], time, xyz)
@@ -798,7 +806,8 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                 shutil.rmtree(orphan)
         tags = dict(OCCLUSION_GROUND=ground_source, OCCLUSION_TRAJECTORY=source,
                     OCCLUSION_COPC_EMPTY=str(empty).lower(),
-                    OCCLUSION_PATH_METHOD=path_method or source, OCCLUSION_QUALITY=quality or path_quality or "unavailable")
+                    OCCLUSION_PATH_METHOD=path_method or source, OCCLUSION_QUALITY=quality or path_quality or "unavailable",
+                    OCCLUSION_SENSOR="collinear" if collinear_on else "path")
         if ground_source == "dtm+lowest_hit":
             tags["OCCLUSION_GROUND_DTM_SHARE"] = str(ground_shares["dtm"])
             tags["OCCLUSION_GROUND_LOWEST_HIT_SHARE"] = str(ground_shares["lowest_hit"])
@@ -826,7 +835,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                 tags["OCCLUSION_DELIVERED_MISS_MEDIAN_M"] = str(delivered_check["median_m"])
         specs = [(number, window.memory, (window.count_cells, 3), (window,)) for number, window in enumerate(layout)]
         specs.sort(key=lambda job: (-layout[job[0]].echoes, -job[1]))
-        context = (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset)
+        context = (index, grid, time, xyz, work, single_files, layer_ranges, time_bounds, pathset, collinear_on)
         spilled = {}
         if partition == "xy_tiles":
             # Decode the cloud once and route each pulse to the tiles its ray can reach. Skip the pass when every
@@ -841,7 +850,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                     spilled = execute(work / "spill", spill_specs, slots, time_windows.spill_window,
                                       time_windows.init_spill,
                                       (index, grid, time, xyz, work, single_files, time_bounds, pathset,
-                                       planning["tile_side_columns"], tile_numbers), stage)
+                                       planning["tile_side_columns"], tile_numbers, collinear_on), stage)
                     stage["windows"] = list(spilled.values())
                     stage["bytes_written"] = sum(w["spill_bytes"] for w in spilled.values())
         with _stage(resources, "traversal", children=True, scratch=work) as stage:
@@ -866,6 +875,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         "single_return_fallback_files": [str(paths[index]) for index in single_files],
         **({"quality": quality} if quality else {}),
         **({"delivered_path_check": delivered_check} if delivered_check is not None else {}),
+        "sensor_position": "collinear" if collinear_on else "path",
         "voxel_m": voxel,
         "grid": {"origin": [round(float(v), 3) for v in grid.origin], "shape": list(grid.shape),
                  "uncropped_shape": list(full_grid.shape), "voxels": math.prod(grid.shape),

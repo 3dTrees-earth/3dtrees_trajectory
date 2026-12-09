@@ -5,6 +5,7 @@ from pathlib import Path
 import laspy
 import numpy as np
 import pytest
+import rasterio
 
 from legacy_occlusion import trace_reference
 from synthetic import _write, flight, scan
@@ -460,3 +461,39 @@ def test_fine_voxel_ground_median_matches_spikes_on_coarse_cells():
     coarse = np.random.default_rng(0).normal(100, 0.3, (60, 40))
     np.testing.assert_array_equal(occlusion._neighbourhood_median(coarse, 0.5),
                                   ndimage.median_filter(coarse, size=11, mode="nearest"))
+
+
+def test_collinear_sensor_follows_occpy_projection():
+    from threedtrees_trajectory.time_windows import collinear_sensors
+
+    # Two pulses: returns listed out of order for the first; the second has coinciding first and last returns.
+    points = [np.array([2.0, 0.0, 1.0, 5.0, 5.0]), np.array([0.0, 0.0, 0.0, 1.0, 1.0]),
+              np.array([8.0, 10.0, 9.0, 3.0, 3.0])]
+    rn = np.array([3, 1, 2, 1, 2], np.uint8)
+    sizes = np.array([3, 2])
+    sensors = (np.array([0.25, 7.0]), np.array([0.5, 8.0]), np.array([20.0, 9.0]))
+    x, y, z = collinear_sensors(points, sensors, rn, sizes)
+    # Pulse 1: line from (0, 0, 10) to (2, 0, 8); the sensor lands on it, perpendicular to the line.
+    first, last = np.array([0.0, 0.0, 10.0]), np.array([2.0, 0.0, 8.0])
+    moved = np.array([x[0], y[0], z[0]])
+    assert np.allclose(np.cross(moved - first, last - first), 0)
+    assert np.isclose(np.dot(np.array([0.25, 0.5, 20.0]) - moved, last - first), 0)
+    # Pulse 2 keeps its path position.
+    assert (x[1], y[1], z[1]) == (7.0, 8.0, 9.0)
+
+
+@needs_untwine
+def test_collinear_sensor_is_recorded_and_off_matches_default(tmp_path):
+    cloud = tmp_path / "flight.laz"
+    time, xyz = flight(cloud, seconds=2, rate=300)
+    shifted = xyz + np.array([0.3, 0.0, 0.0])  # a path beside the scanner, like an unapplied lever arm
+    reports = {}
+    for mode in ("off", "on"):
+        copc, cog = tmp_path / f"{mode}.copc.laz", tmp_path / f"{mode}.tif"
+        reports[mode] = occlusion.run([cloud], time, shifted, copc, cog, voxel=1, threads=1, collinear=mode)
+        with rasterio.open(cog) as raster:
+            assert raster.tags()["OCCLUSION_SENSOR"] == ("collinear" if mode == "on" else "path")
+    assert reports["on"]["missing_returns"] < reports["off"]["missing_returns"]
+    default = occlusion.run([cloud], time, shifted, tmp_path / "d.copc.laz", tmp_path / "d.tif", voxel=1, threads=1)
+    assert default["sensor_position"] == "path"  # auto applies only to a delivered path that misses
+    assert default["voxels_ground_to_canopy"] == reports["off"]["voxels_ground_to_canopy"]
