@@ -291,6 +291,9 @@ def _bounded_map(pool, workers, fn, items):
             pending.append(pool.submit(fn, value))
 
 
+_KEEP_SURFACE = None
+
+
 def _scan_file(pool, workers, source, interval, stride, grid, spool):
     scan = partial(_scan, source, interval, stride, spool, grid)
     sample = _Store(*PULSE_COLUMNS)
@@ -310,7 +313,8 @@ def _scan_file(pool, workers, source, interval, stride, grid, spool):
         angles |= batch.angles
         sample.extend(batch.sample)
         blocks.extend(batch.blocks)
-        surfaces.extend(batch.surfaces)
+        # Column extrema per block (about 8 bytes per point) go straight to the index's scratch shelf.
+        surfaces.extend(map(_KEEP_SURFACE, batch.surfaces) if _KEEP_SURFACE is not None else batch.surfaces)
         for key, window in batch.windows.items():
             windows[key].append(window)
     if points != source.points or low == high:
@@ -457,6 +461,16 @@ def _summarize(scans, recovered, info):
 
 
 def try_estimate(paths, interval, workers, check_platform, scratch, scan_index=None):
+    global _KEEP_SURFACE
+    shelf = getattr(scan_index, "summaries", None)
+    _KEEP_SURFACE = getattr(shelf, "store", None)
+    try:
+        return _try_estimate(paths, interval, workers, check_platform, scratch, scan_index)
+    finally:
+        _KEEP_SURFACE = None
+
+
+def _try_estimate(paths, interval, workers, check_platform, scratch, scan_index=None):
     """Fit ordinary paired LAS/LAZ by window, with the existing reader as a compatibility fallback."""
     if len(paths) > np.iinfo(np.uint16).max + 1:
         return None
