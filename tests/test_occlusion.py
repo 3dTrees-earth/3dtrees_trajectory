@@ -447,3 +447,16 @@ def test_the_copc_holds_empty_voxels_unless_skipped(tmp_path):
 def test_skip_empty_needs_the_occlusion_outputs(tmp_path):
     flight(tmp_path / "f.laz", seconds=2, rate=200)
     assert main([str(tmp_path / "f.laz"), "-o", str(tmp_path / "p.csv"), "--occlusion-skip-empty"]) != 0
+
+
+def test_fine_voxel_ground_median_matches_spikes_on_coarse_cells():
+    from scipy import ndimage
+
+    ground = np.full((300, 200), 100.0)
+    ground[150:160, 80:90] = 104.0  # a 1 m crown patch at 0.1 m, well above the 5 m median
+    median = occlusion._neighbourhood_median(ground, 0.1)
+    assert median.shape == ground.shape
+    assert np.allclose(median, 100.0)
+    coarse = np.random.default_rng(0).normal(100, 0.3, (60, 40))
+    np.testing.assert_array_equal(occlusion._neighbourhood_median(coarse, 0.5),
+                                  ndimage.median_filter(coarse, size=11, mode="nearest"))

@@ -21,7 +21,7 @@ def library():
     for candidate in candidates:
         if candidate.is_file():
             lib = ctypes.CDLL(str(candidate))
-            lib.trace_rays.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int32, ctypes.c_void_p]
+            lib.trace_rays.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32]
             lib.trace_rays.restype = None
             lib.sum_counts.argtypes = [ctypes.c_void_p] * 7
             lib.sum_counts.restype = None
@@ -62,7 +62,9 @@ def layers(grid, top, ground):
 
 
 class Walker:
-    def __init__(self, grid, columns, counts):
+    def __init__(self, grid, columns, counts, owned=False):
+        """``owned``: the columns are an XY tile of a partition. Rays that never pass over it are skipped, and the
+        pulse statistics count only pulses whose last echo lies in the tile, so tiles sum to whole-grid totals."""
         self.grid_args = (
             np.ascontiguousarray(grid.origin, dtype=np.float64),
             np.ascontiguousarray(grid.origin + np.array(grid.shape) * grid.voxel, dtype=np.float64),
@@ -70,13 +72,15 @@ class Walker:
         )
         self.count_args = columns.rectangle, columns.first, columns.offsets, counts
         self.stats = np.zeros(2, np.int64)
+        self.owned = int(owned)
         self.trace = library().trace_rays
 
     def add(self, coordinates, sensors, returns=None, pulses=None):
         coords, xyz = np.column_stack(coordinates), np.column_stack(tuple(sensors))
         self.trace(*(array.ctypes.data for array in (*self.grid_args, *self.count_args, coords, xyz)),
                    returns.ctypes.data if returns is not None else None,
-                   pulses.ctypes.data if pulses is not None else None, len(xyz), self.stats.ctypes.data)
+                   pulses.ctypes.data if pulses is not None else None, len(xyz), self.stats.ctypes.data,
+                   self.owned)
 
 
 def sum_block(columns, values, start, stop, counts):

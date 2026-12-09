@@ -380,3 +380,52 @@ def test_copc_node_window_keeps_file_order_and_respects_all_budgets(monkeypatch,
     ]
     batches = cloud_io._node_batches(nodes, 10, tmp_path / "flight.copc.laz")
     assert [[node.offset for node in batch] for batch in batches] == [[10, 20], [30], [40], [60], [70]]
+
+
+@pytest.mark.parametrize("voxel", [0.3, 0.5])
+def test_xy_tile_counts_match_whole_grid(tmp_path, monkeypatch, voxel):
+    from threedtrees_trajectory import window_input
+
+    monkeypatch.setattr(window_input, "INDEX_POINTS", 51)
+    monkeypatch.setattr(time_windows, "TILE_SWITCH_BYTES", 0)
+    monkeypatch.setattr(time_windows, "TILE_COUNT_BYTES", 4096)
+    cloud = tmp_path / "flight.laz"
+    time, xyz = flight(cloud, seconds=2, rate=300)
+    grid, _ = occlusion._grid([cloud], voxel)
+    counters = dict(echoes_read=0, echoes_outside_path=0, traversed_pulses=0, missing_returns=0)
+    expected = trace_reference([cloud], grid, time, xyz, counters)
+    index = ScanIndex([cloud], None)
+    index.populate()
+    bounds = time[0] - 1, time[-1] + 1
+    layers = np.zeros(grid.shape[:2], np.int32), np.full(grid.shape[:2], grid.shape[2], np.int32)
+    planning = {}
+    windows = time_windows.plan(index, grid, time, xyz, bounds, 6, occlusion.DEFAULT_BUDGET, layers, stats=planning)
+    assert planning["partition"] == "xy_tiles" and len(windows) >= 6
+    covered = np.zeros(grid.shape[:2], np.int32)
+    for window in windows:
+        covered[window.bounds[:2]] += 1
+        assert time_windows.COUNT_BYTES * window.count_cells <= 4096 or window.shape[:2] == (1, 1)
+    assert covered.max() == 1  # every column is counted by one tile only
+    time_windows.init_worker(index, grid, time, xyz, tmp_path, (), layers, bounds)
+    stats = [time_windows.trace_window(number, window) for number, window in enumerate(windows)]
+    block = tuple(slice(0, size) for size in grid.shape)
+    (_, _, summed), = time_windows.summed_counts(tmp_path, windows, [block], layers)
+    np.testing.assert_array_equal(summed, expected)
+    # Each pulse is counted by the tile holding its last echo, so the totals match whole-grid tracing.
+    assert sum(window["traversed_pulses"] for window in stats) == counters["traversed_pulses"]
+    assert sum(window["missing_returns"] for window in stats) == counters["missing_returns"]
+
+
+@needs_untwine
+def test_xy_tiles_and_time_windows_write_identical_products(tmp_path, monkeypatch):
+    monkeypatch.setattr(window_jobs, "available_memory", lambda: 6 * 2**30)
+    cloud = tmp_path / "flight.las"
+    time, xyz = flight(cloud, seconds=2, rate=300)
+    results = []
+    for switch in (time_windows.TILE_SWITCH_BYTES, 0):
+        monkeypatch.setattr(time_windows, "TILE_SWITCH_BYTES", switch)
+        monkeypatch.setattr(time_windows, "TILE_COUNT_BYTES", 2048)
+        copc, cog = (tmp_path / f"{switch}.{ext}" for ext in ("copc.laz", "tif"))
+        report = occlusion.run([cloud], time, xyz, copc, cog, voxel=0.5, threads=2)
+        results.append((copc.read_bytes(), cog.read_bytes(), report["voxels_ground_to_canopy"]))
+    assert results[0] == results[1]

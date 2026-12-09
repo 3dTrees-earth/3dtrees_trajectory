@@ -71,6 +71,31 @@ struct Counts {
         }
     };
 
+    // Does the ray, from its grid entry to its grid exit, pass over this rectangle (with one voxel of margin)?
+    bool reaches(const Grid& grid, const double* sensor, const XYZ& direction, double enter) const {
+        double low = enter, high = std::numeric_limits<double>::infinity();
+        for (int axis = 0; axis < 3; ++axis) {  // grid exit
+            const auto bound = direction[axis] > 0.0 ? grid.upper[axis] : grid.lower[axis];
+            high = std::min(high, (bound - sensor[axis]) / direction[axis]);
+        }
+        for (int axis = 0; axis < 2; ++axis) {
+            const auto size = (grid.upper[axis] - grid.lower[axis]) / grid.shape[axis];
+            const auto a = (grid.lower[axis] + (rectangle[axis] - 1) * size - sensor[axis]) / direction[axis];
+            const auto b = (grid.lower[axis] + (rectangle[axis + 2] + 1) * size - sensor[axis]) / direction[axis];
+            low = std::max(low, std::min(a, b));
+            high = std::min(high, std::max(a, b));
+        }
+        return low <= high;
+    }
+
+    bool owns(const Grid& grid, const XYZ& point) const {
+        auto cell = grid.cell(point);
+        for (int axis = 0; axis < 2; ++axis) {
+            cell[axis] = std::clamp(cell[axis], 0, grid.shape[axis] - 1);
+        }
+        return cell[0] >= rectangle[0] && cell[0] < rectangle[2] && cell[1] >= rectangle[1] && cell[1] < rectangle[3];
+    }
+
     Column column_at(int32_t x, int32_t y) const {
         if (x < rectangle[0] || y < rectangle[1] || x >= rectangle[2] || y >= rectangle[3]) {
             return {nullptr, 0, 0};
@@ -94,7 +119,7 @@ double distance_squared(const XYZ& point, const double* origin) {
 
 template<bool Multi>
 void trace_pulse(const Grid& grid, const Counts& counts, const double* coords, const double* sensor,
-                 const uint8_t* returns, int n, int64_t* stats) {
+                 const uint8_t* returns, int n, int64_t* stats, bool owned) {
     std::array<XYZ, 15> echoes;
     for (int i = 0; i < n; ++i) {
         auto& echo = echoes[Multi ? returns[i] - 1 : 0];
@@ -114,7 +139,14 @@ void trace_pulse(const Grid& grid, const Counts& counts, const double* coords, c
     if (!grid.entry(sensor, direction, enter) || !std::isfinite(enter)) {
         return;
     }
-    ++stats[0];
+    if (owned && !counts.reaches(grid, sensor, direction, enter)) {
+        return;  // the ray never crosses this tile's columns
+    }
+    // A tile counts the pulse statistics for pulses whose last echo lies in its columns.
+    const bool count_stats = !owned || counts.owns(grid, echoes[n - 1]);
+    if (count_stats) {
+        ++stats[0];
+    }
     XYZ start;
     for (int axis = 0; axis < 3; ++axis) {
         start[axis] = sensor[axis] + enter * direction[axis];
@@ -182,7 +214,7 @@ void trace_pulse(const Grid& grid, const Counts& counts, const double* coords, c
         }
     }
     if constexpr (Multi) {
-        if (hit < n - outside) {
+        if (count_stats && hit < n - outside) {
             stats[1] += n - hit;
         }
     }
@@ -192,18 +224,19 @@ void trace_pulse(const Grid& grid, const Counts& counts, const double* coords, c
 extern "C" void trace_rays(const double* lower, const double* upper, const int32_t* shape,
                            const int32_t* rectangle, const int32_t* first_layer, const int64_t* offsets,
                            uint32_t* values, const double* coords, const double* sensors,
-                           const uint8_t* returns, const int32_t* pulses, int32_t n, int64_t* stats) {
+                           const uint8_t* returns, const int32_t* pulses, int32_t n, int64_t* stats,
+                           int32_t owned) {
     const Grid grid{lower, upper, shape};
     const Counts counts{rectangle, first_layer, offsets, values};
     if (pulses) {
         for (int32_t i = 0; i < n; ++i) {
             const int32_t first = pulses[i];
             trace_pulse<true>(grid, counts, coords + 3LL * first, sensors + 3LL * i,
-                              returns + first, pulses[i + 1] - first, stats);
+                              returns + first, pulses[i + 1] - first, stats, owned != 0);
         }
     } else {
         for (int32_t i = 0; i < n; ++i) {
-            trace_pulse<false>(grid, counts, coords + 3LL * i, sensors + 3LL * i, nullptr, 1, stats);
+            trace_pulse<false>(grid, counts, coords + 3LL * i, sensors + 3LL * i, nullptr, 1, stats, owned != 0);
         }
     }
 }

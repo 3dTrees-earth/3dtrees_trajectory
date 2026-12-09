@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import mmap
 import os
 import resource
 from bisect import bisect_right
@@ -35,6 +36,7 @@ class TimeWindow:
     blocks: tuple
     echoes: int
     count_cells: int
+    owned: bool = False  # an XY tile of a partition: rays that miss it are skipped
 
     @property
     def shape(self):
@@ -88,7 +90,103 @@ def _plan_window(index, grid, time, xyz, lower, upper, layer_ranges, pathset=Non
     return TimeWindow(lower, upper, extent, files, sum(block.stop - block.start for block in blocks), cells)
 
 
-def plan(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None):
+def plan(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None, stats=None):
+    """GPS-time windows over the whole extent, or XY tiles when time windows would store the grid many times."""
+    stats = {} if stats is None else stats
+    try:
+        windows = _plan_time(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset)
+        time_bytes = sum(COUNT_BYTES * window.count_cells for window in windows)
+    except ValueError:
+        windows, time_bytes = None, None
+    stats["time_window_count_bytes"] = time_bytes
+    if windows is not None and time_bytes <= TILE_SWITCH_BYTES:
+        stats["partition"] = "gps_time"
+        return windows
+    stats["partition"] = "xy_tiles"
+    return _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset)
+
+
+# Time windows each cover most of the grid, so their counts repeat it once per window.
+# Above this total, trace XY tiles instead: every voxel column is counted in one tile only.
+TILE_SWITCH_BYTES = int(float(os.environ.get("TRAJECTORY_OCCLUSION_TILE_SWITCH_GIB", 8)) * GIB)
+TILE_COUNT_BYTES = int(float(os.environ.get("TRAJECTORY_OCCLUSION_TILE_GIB", 1)) * GIB)  # count storage per tile
+
+
+def _plan_tiles(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None):
+    """Tile the XY extent so each tile's counts fit TILE_COUNT_BYTES, with at least ``slots`` tiles.
+
+    Each tile reads only the blocks whose rays can reach it and counts only its own columns. Rays still step
+    through the whole grid, so the counts equal those of whole-grid windows."""
+    lower, upper = time_bounds
+    first, stop = layer_ranges
+    cells = np.maximum(0, stop - first).astype(np.int64)
+    blocks = [(file, block) for file, file_blocks in enumerate(index.blocks) for block in file_blocks
+              if block.overlaps(lower, upper)]
+    if not blocks:
+        return []
+    reach = np.empty((len(blocks), 2, 2), np.int64)  # per block: column range in x and y its rays can touch
+    for number, (_, block) in enumerate(blocks):
+        low, high = _ray_bounds(block, lower, upper, grid, time, xyz, pathset)
+        reach[number, 0] = np.maximum(0, np.floor((low[:2] - grid.origin[:2]) / grid.voxel).astype(int) - 1)
+        reach[number, 1] = np.minimum(grid.shape[:2], np.floor((high[:2] - grid.origin[:2]) / grid.voxel).astype(int) + 2)
+    sizes = np.array([block.stop - block.start for _, block in blocks], np.int64)
+    files = len(index.blocks)
+
+    def window(x0, x1, y0, y1, t0=lower, t1=upper):
+        hit = ((reach[:, 0, 0] < x1) & (reach[:, 1, 0] > x0) & (reach[:, 0, 1] < y1) & (reach[:, 1, 1] > y0))
+        chosen = [[] for _ in range(files)]
+        echoes = 0
+        for number in np.flatnonzero(hit):
+            file, block = blocks[number]
+            if block.overlaps(t0, t1):
+                chosen[file].append(block)
+                echoes += int(sizes[number])
+        bounds = (slice(x0, x1), slice(y0, y1), slice(0, grid.shape[2]))
+        return TimeWindow(t0, t1, bounds, tuple(map(tuple, chosen)), echoes, int(cells[x0:x1, y0:y1].sum()), True)
+
+    tiles = [window(0, grid.shape[0], 0, grid.shape[1])]
+    while True:
+        tiles.sort(key=lambda tile: tile.count_cells)
+        largest = tiles[-1]
+        if COUNT_BYTES * largest.count_cells <= TILE_COUNT_BYTES and len(tiles) >= slots:
+            break
+        xs, ys, _ = largest.bounds
+        if xs.stop - xs.start < 2 and ys.stop - ys.start < 2:
+            break
+        tiles.pop()
+        # Halve the longer side at its median count cell, so both halves carry similar memory.
+        if xs.stop - xs.start >= ys.stop - ys.start:
+            profile = cells[xs, ys].sum(axis=1)
+            cut = xs.start + int(np.clip(np.searchsorted(np.cumsum(profile), profile.sum() / 2), 1, len(profile) - 1))
+            parts = (window(xs.start, cut, ys.start, ys.stop), window(cut, xs.stop, ys.start, ys.stop))
+        else:
+            profile = cells[xs, ys].sum(axis=0)
+            cut = ys.start + int(np.clip(np.searchsorted(np.cumsum(profile), profile.sum() / 2), 1, len(profile) - 1))
+            parts = (window(xs.start, xs.stop, ys.start, cut), window(xs.start, xs.stop, cut, ys.stop))
+        tiles.extend(part for part in parts if part.echoes)
+        if len(tiles) >= MAX_WINDOWS:
+            raise ValueError("The occlusion tiles exceed the window limit. Increase --voxel or restrict the acquisition.")
+    # A tile with too many echoes for one worker is traced in consecutive GPS intervals over the same columns.
+    result = []
+    pending = tiles[::-1]
+    while pending:
+        tile = pending.pop()
+        if tile.memory <= budget and tile.echoes <= TRACE_LIMIT:
+            result.append(tile)
+            continue
+        middle = tile.lower / 2 + tile.upper / 2
+        if not tile.lower < middle < tile.upper or len(result) + len(pending) >= MAX_WINDOWS - 1:
+            raise ValueError("An occlusion tile exceeds the occlusion grid memory or native echo budget. "
+                             "Increase --voxel or --grid-memory-gib, or restrict the acquisition.")
+        xs, ys, _ = tile.bounds
+        for t0, t1 in ((tile.lower, middle), (middle, tile.upper)):
+            part = window(xs.start, xs.stop, ys.start, ys.stop, t0, t1)
+            if part.echoes:
+                pending.append(part)
+    return result
+
+
+def _plan_time(index, grid, time, xyz, time_bounds, slots, budget, layer_ranges, pathset=None):
     if budget <= WORKING_BYTES:
         raise ValueError("The occlusion job lacks memory for one GPS-time worker.")
     lower, upper = time_bounds
@@ -135,7 +233,7 @@ def trace_window(number, window):
     destination, marker = window_files(work, number)
     pending = destination.with_suffix(".part")
     counts = np.lib.format.open_memmap(pending, mode="w+", dtype=np.uint32, shape=(columns.cells, 3))
-    tracer = Walker(grid, columns, counts)
+    tracer = Walker(grid, columns, counts, owned=window.owned)
     decoded = recovered = unpaired = traced = unassigned = 0
     for file, blocks in enumerate(window.blocks):
         fragments = []
@@ -286,6 +384,10 @@ def count_blocks(work, windows, layer_ranges):
     else:
         stored = lru_cache(maxsize=max(1, min(32, map_limit, cache_bytes // max(sizes))))(open_window)
 
+    # Mapped count pages stay resident until unmapped. When the counts exceed a quarter of the job's memory,
+    # drop each window's pages after use; they are clean and re-read from the page cache when needed.
+    release = sum(window_files(work, number)[0].stat().st_size for number in range(len(windows))) > cache_bytes // 2
+
     def read(block):
         start = np.array([part.start for part in block], dtype=np.int32)
         stop = np.array([part.stop for part in block], dtype=np.int32)
@@ -295,6 +397,8 @@ def count_blocks(work, windows, layer_ranges):
                 continue
             columns, values = stored(number)
             sum_block(columns, values, start, stop, counts)
+            if release and getattr(values, "_mmap", None) is not None:
+                values._mmap.madvise(mmap.MADV_DONTNEED)
         if counts.max(initial=0) > np.iinfo(np.uint32).max:
             raise ValueError("Too many pulses traversed a voxel for the 32-bit output count.")
         return np.moveaxis(counts.astype(np.uint32), -1, 0)

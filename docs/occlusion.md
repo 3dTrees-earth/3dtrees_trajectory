@@ -33,7 +33,9 @@ CRS or with a local placeholder is sampled in the cloud coordinates. When one in
 other has no usable CRS, the products and debug report record the coordinate assumption. A DTM outside
 the cloud triggers a warning and falls back to lowest hits. Nodata and uncovered columns also use lowest hits.
 That estimate starts at the centre of the lowest filled voxel per column, fills empty
-columns from the nearest estimate and replaces heights more than 2 m above the local 5 m median.
+columns from the nearest estimate and replaces heights more than 2 m above the local 5 m median. Below 0.5 m
+voxels the median is taken on 0.5 m cells (median of each cell, then the 5 m median), which keeps it to
+seconds at 0.1 m.
 The highest filled voxel caps each column.
 
 | File | Contents |
@@ -68,6 +70,14 @@ the estimated memory of each window within the available cgroup memory and `--th
 cache is reclaimable. Dirty and writeback pages count toward the working budget. The scheduler adjusts
 subsequent reservations using each completed window's peak RSS. If a worker runs out of memory, the job exits
 with code 127 so the scheduler or operator can retry it with more memory.
+
+GPS-time windows each cover most of the plot, so their counts repeat the grid once per window. When that
+total would exceed 8 GiB (fine voxels or large flights), the planner tiles the XY extent instead: each tile
+counts only its own columns (about 1 GiB of counts per tile, at least one tile per worker), reads only the
+blocks whose rays can reach it and skips rays that never pass over it. Rays still step through the whole grid,
+so counts, classes and products equal those of time windows byte for byte, and each pulse's statistics are
+counted once, by the tile holding its last echo. The debug report records the choice in
+`occlusion.time_windows` (`partition`: `gps_time` or `xy_tiles`).
 
 Workers merge counts and classify independent voxel blocks. The writer publishes COPC records and raster windows
 in grid order. Repeat the same command to resume an interrupted run and reuse finished windows. Keep the

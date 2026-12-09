@@ -324,18 +324,37 @@ def _surface_indices(nhit: np.ndarray, grid: Grid) -> tuple[np.ndarray, np.ndarr
 
 def _ground_from_lowest(lowest: np.ndarray, grid: Grid, raster_columns=None) -> tuple[np.ndarray, int]:
     """Ground from the lowest filled voxel per column with neighbourhood spike correction."""
-    from scipy import ndimage
-
     has = lowest >= 0
     ground = np.where(has, grid.origin[2] + (lowest + 0.5) * grid.voxel, np.nan)
     ground = _fill_nearest(ground)
-    size = max(3, int(round(SPIKE_WINDOW_M / grid.voxel)) | 1)
-    median = ndimage.median_filter(ground, size=size, mode="nearest")
+    median = _neighbourhood_median(ground, grid.voxel)
     spikes = has & (ground > median + SPIKE_M)
     if raster_columns is not None:
         spikes &= ~raster_columns
     ground[spikes] = median[spikes]
     return ground, int(spikes.sum())
+
+
+MEDIAN_CELL_M = 0.5  # finer voxels take the spike median on cells of about this size
+
+
+def _neighbourhood_median(ground: np.ndarray, voxel: float) -> np.ndarray:
+    """Median of the ground estimate over SPIKE_WINDOW_M. Below MEDIAN_CELL_M the median runs on block medians of
+    about MEDIAN_CELL_M (a 51 x 51 filter at 0.1 m takes minutes per million columns) and is repeated back."""
+    from scipy import ndimage
+
+    factor = max(1, int(round(MEDIAN_CELL_M / voxel)))
+    if factor == 1:
+        size = max(3, int(round(SPIKE_WINDOW_M / voxel)) | 1)
+        return ndimage.median_filter(ground, size=size, mode="nearest")
+    nx, ny = ground.shape
+    cx, cy = -(-nx // factor), -(-ny // factor)
+    padded = np.pad(ground, ((0, cx * factor - nx), (0, cy * factor - ny)), mode="edge")
+    blocks = padded.reshape(cx, factor, cy, factor).transpose(0, 2, 1, 3).reshape(cx, cy, factor * factor)
+    coarse = np.median(blocks, axis=2)
+    size = max(3, int(round(SPIKE_WINDOW_M / (voxel * factor))) | 1)
+    coarse = ndimage.median_filter(coarse, size=size, mode="nearest")
+    return np.repeat(np.repeat(coarse, factor, axis=0), factor, axis=1)[:nx, :ny]
 
 
 @contextmanager
@@ -730,8 +749,9 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
     layer_ranges = ray_walk.layers(grid, top, ground)
     with _stage(resources, "plan GPS-time windows") as planning:
         layout = time_windows.plan(index, grid, time, xyz, time_bounds, slots, min(budget, available_memory()), layer_ranges,
-                                   pathset=pathset)
+                                   pathset=pathset, stats=planning)
         planning.update(windows=len(layout), estimated_checkpoint_bytes=sum(12 * w.count_cells for w in layout))
+    partition = planning.get("partition", "gps_time")
     identity = identify(paths,
                         [str(copc.resolve()), str(cog.resolve()), voxel, source, quality, list(single_files),
                          [(w.lower, w.upper, [(s.start, s.stop) for s in w.bounds]) for w in layout],
@@ -797,7 +817,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         "grid": {"origin": [round(float(v), 3) for v in grid.origin], "shape": list(grid.shape),
                  "uncropped_shape": list(full_grid.shape), "voxels": math.prod(grid.shape),
                  "uncropped_voxels": math.prod(full_grid.shape)},
-        "time_windows": {"windows": len(layout), "budget_bytes": budget,
+        "time_windows": {"windows": len(layout), "budget_bytes": budget, "partition": partition,
                          "peak_concurrent_workers": stage["peak_concurrent_workers"],
                          "reused_windows": stage["reused_windows"]},
         "ground": ground_source,
