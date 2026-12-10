@@ -657,7 +657,6 @@ def _ordered_blocks(blocks, classify_block, workers):
 
 
 COG_BLOCK = 512
-COG_STRIP_BYTES = 2 * 2**30  # above this, the COG driver's full-width strip of all bands is too large
 RAW_INTERMEDIATE_BYTES = 8 * GIB  # larger band intermediates are written DEFLATE-compressed
 
 
@@ -818,26 +817,17 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         with _stage(resources, "COG write", scratch=work.parent) as stage:
             stage["bytes_read"] = raster.stat().st_size
             stage.update(threads=cog_threads, bands=len(names))
+            overviews = {}
             if wide_raster:
                 # The COG driver builds overviews from the full-resolution tiles band by band, which dominates
                 # wide rasters (2014 at 0.1 m: 47 of 54 min). Building the levels on the intermediate first is
-                # about 3.5x faster. The COG driver also writes pixel-interleaved tiles and reads a full-width
-                # strip of every band at once (512 rows x 6,577 columns x 434 bands = 5.8 GB on 2014 at 0.1 m).
-                # The classic cloud-optimized GeoTIFF copy (tiled, internal overviews copied first) can write
-                # band-interleaved tiles band by band; pixels are the same.
+                # about 3.5x faster; the copy then reuses them. The COG driver reads a full-width strip of all
+                # bands while copying (about 6 GB at 0.1 m on 2014 and 1844), the job's memory peak; kept for
+                # the proper COG layout and 2-4x smaller files.
                 _build_cog_overviews(raster, COG_BLOCK, cog_threads)
-                strip = COG_BLOCK * nx * len(names) * 4
-                if strip > COG_STRIP_BYTES:
-                    copy_raster(raster, cog, driver="GTiff", tiled=True, blockxsize=COG_BLOCK, blockysize=COG_BLOCK,
-                                compress="DEFLATE", predictor=3, interleave="band", COPY_SRC_OVERVIEWS="YES",
-                                BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads))
-                    stage["cog_layout"] = "band-interleaved, overviews first (classic cloud-optimized GeoTIFF)"
-                else:
-                    copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=COG_BLOCK,
-                                BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads), OVERVIEWS="FORCE_USE_EXISTING")
-            else:
-                copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=COG_BLOCK,
-                            BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads))
+                overviews["OVERVIEWS"] = "FORCE_USE_EXISTING"
+            copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=COG_BLOCK,
+                        BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads), **overviews)
             stage["bytes_written"] = cog.stat().st_size
     stats = {name: int(classes_total[code]) for name, code in
              (("filled", FILLED), ("empty", EMPTY), ("occluded", OCCLUDED), ("unobserved", UNOBSERVED))}
