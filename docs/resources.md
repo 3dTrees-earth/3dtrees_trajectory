@@ -50,19 +50,28 @@
 
 Memory grows about (0.5/voxel)^2.5 below 0.5 m. Very large flights at 0.25 m can exceed 140 GB and then exit 127.
 
-### 0.1 m (1.1.0, XY tiles with decode-once spill)
+### Memory in 1.1.0
 
-| Dataset at 0.1 m, 10 cores | 2014 (0.48 GB, 52 M points, 0.5 km²) | 1844 (7.7 GB, 678 M points) |
-| --- | ---: | ---: |
-| wall | 18–31 min (geos under load) | 47 min |
-| peak RSS main / all workers | 15.7 GiB / 11–25 GiB | 7.0 GiB / 15.5 GiB |
-| counts on scratch | 12.8 GB | 48 GB |
-| COPC (empty voxels left out) / COG | 2.8 GB / 1.1–2.3 GB | 2.6 GB / 0.8 GB |
-| occluded share (0.5 m) | 24.7 % (5.3 %) | 2.2 % (0.49 %) |
+The debug report records `resources.peak_anon_bytes`: the private memory of the job and all its workers, without
+page cache. That is what a job needs; container caps and cgroup peaks also count reclaimable file cache.
 
-Memory at 0.1 m follows the plot area more than the point count: the main process keeps per-column arrays for the
-whole grid (2585, 2.7 km², 7 B points: 57 GiB main). Scratch holds the counts (12 bytes per stored voxel), the spill
-(about 24–48 bytes per echo and tile reached) and the product intermediates.
+| Run (10 cores) | voxel | 1.1.0 before memory work | 1.1.0 | wall |
+| --- | ---: | ---: | ---: | ---: |
+| 1925 (5 M points) | 0.5 m | - | 0.6 GiB | 2 min |
+| 1925 | 0.1 m | 7.3 GiB (RSS) | 3.1 GiB | 2 min |
+| 2014 (0.48 GB, 52 M points, 0.5 km²) | 0.5 m | - | 3.9 GiB | 1.5 min |
+| 2014 | 0.1 m | 7.9 GiB | 4.6 GiB | 31–37 min (geos loaded) |
+| 1844 (7.7 GB, 678 M points) | 0.5 m | 6.3 GiB main (1.0.0) | 3.9 GiB | 5 min |
+| 1844 | 0.1 m | 7.8 GiB | 4.4 GiB | 48 min |
+| 2585 (70 GB, 7 B points, 2.7 km²), planning only | 0.1 m | 57.8 GiB main | 10.6 GiB main | - |
+
+What changed: block column extrema go to scratch as they are read (8 bytes per point stayed in memory before);
+each tracing job carries only its window's layer ranges; spill buffers are 1 MiB per tile; above a 2 GiB strip the
+COG is written band-interleaved with its overviews first, because the COG driver reads a full-width strip of every
+band (5.8 GB on 2014 at 0.1 m). Those band-interleaved COGs hold the same pixels but are about 2-4 times larger
+(2014 at 0.1 m: 2.0 instead of 1.1 GB).
+
+At 0.1 m on 2014 and 1844 the counts take 12-48 GB of scratch and the spill 8 GB; products are listed above.
 
 ## Galaxy Europe (TPV)
 
@@ -134,12 +143,10 @@ Across all 36 jobs the median wall time was 17.06 s, compared with 26.97 s in th
 RSS was 3.56 GB. The largest input charged 77.30 GB to its cgroup, which also accounted for file cache.
 For 2585, the delivered-path median horizontal error remains 37.8 m. Quality labels measure pulse fit residuals.
 
-Draft for 1.1.0 at 0.1 m (from the runs above; not deployed):
+Draft for 1.1.0 (not deployed): request the measured private peak plus margin. 1.1.0 needs 3.9-4.6 GiB on 2014 and 1844
+at 0.5 m and 0.1 m, and about 11 GiB of main memory on 2585 at 0.1 m (planning measured, tracing not run).
 
 ```yaml
-rules:
-  - if: voxel <= 0.15
-    mem: min(140, 32 + input_size * 3)               # 2014: 33 GB (needs ~27), 1844: 55 GB (needs ~23)
+cores: 10
+mem: min(140, 6 + input_size * 0.1)   # GB: 2014 6.0, 1844 6.8, 2585 13 (was 20 + 0.55 x size: 24 GB for 1844)
 ```
-
-Flights above about 1.5 km² at 0.1 m (e.g. 2585) need more than 140 GB until the main process keeps per-tile arrays.
