@@ -141,3 +141,49 @@ TLS reads OccPy's sensor-position file (`#Name,X,Y,Z,...`) or a 3Dtrees station 
 id is its file name without extension, the given `--scan-ids`, or the slice of the file name or id; clouds without a
 position are skipped with a warning, as in OccPy. TLS runs occlusion only (no `-o`, no `--trajectory`) and needs
 GPS time to group returns into pulses.
+
+## OccPy outputs
+
+OccPy's remaining outputs are available on request. They need `--occlusion-copc` and `--occlusion-cog`, keep the
+counts for every voxel of the grid (not only the ground-to-canopy band), and leave the COPC and COG unchanged. The
+code is ported from OccPy 0.3.0 (Daniel Kükenbrink, MIT) and credited in `occpy_exports.py`. On dataset 1925 at 0.5 m
+and 0.1 m every array below equals upstream OccPy 45b60f2 on the same grid (local parity runs, 10 Dec 2026).
+
+| Option | OccPy function | Output |
+| --- | --- | --- |
+| `--occlusion-grids NPZ` | `OccPy.save_raytracing_output` | `Nhit`, `Nmiss`, `Nocc` (int32), `Classification` (uint8, 1 filled, 2 empty, 3 occluded, 4 unobserved), indexed `[x, y, z]` from the grid minimum, plus `plot_dim` and `vox_dim` |
+| `--occlusion-dtm-out TIF`, `--occlusion-dtm-sigma S` | `terrainmodel.nhit_to_dtm` (`smoothing_sigma`) | lowest hit per column at the voxel centre, nodata −9999, optional nodata-aware Gaussian smoothing in voxels |
+| `--occlusion-dsm-out TIF`, `--occlusion-dsm-sigma S` | `terrainmodel.nhit_to_dsm` | highest hit per column, as above |
+| `--occlusion-normalized-grids NPZ` | `util.normalize_occlusion_grids` | `Nhit_norm`, `Nmiss_norm`, `Nocc_norm`, `Classification_norm` (int64, `[x, y, layer above ground]`), `chm` (`[y, x]` from the south) and `OcclFrac2D` (`[x, y]`, with `--occlusion-lower-threshold`) |
+| `--occlusion-normalize-ground auto/dtm/hits` | DTM file given to `normalize_occlusion_output` | auto: `--dtm` when given, else the hit DTM (with `--occlusion-dtm-sigma`) |
+| `--occlusion-normalize-top auto/dsm/hits/last_hit` | DSM file, or none (last hit per column) | auto: `--dsm` when given, else last hit |
+| `--occlusion-ply ZIP` | `output_voxels` (`util.prepare_ply`, `OSToolBox.write_ply`) | binary PLY meshes `Nhit`, `Nmiss`, `Nocc`, `Classification`, `Occl` and, with the normalised grids, the four `_norm` meshes |
+| `--occlusion-transect-png PNG` (+ `-axis 0/1/2`, `-range START END`, `-mode binary/fraction`, `-vert-buffer M`, `-nhit-range MIN MAX`) | `visualization.plot_transect` on the normalised grids with their CHM | transect figure |
+| `--occlusion-profile-png PNG` (+ `-low-threshold M`, `-vert-buffer M`, `-max-percentage P`) | `visualization.plot_profile` on `Classification_norm` | vertical profile of filled, occluded and empty voxels |
+| `--occlusion-terrain-png PNG` | `visualization.plot_terrain_models` | hit DTM, DSM and CHM side by side |
+| `--occlusion-single-return auto/on/off` | `single_return` | auto: each echo by its own return fields |
+| `--occlusion-check-returns-all-files` | `check_returns_all_files` | probe the first file only |
+| `--occlusion-export-max-gib G` | — | 8: refuse larger grid, normalised or PLY exports before tracing (exit 2) |
+
+Notes:
+
+- **Size.** The grids take 13 bytes per voxel and the normalised grids up to 32 more, uncompressed; the `.npz` files
+  are deflated. The PLY meshes take 412 bytes per written voxel, and the `Classification` mesh writes every voxel of
+  the grid. 1925 at 0.1 m (111 M voxels) holds 1.4 GB of grids, but its PLY meshes would need about 108 GiB and are
+  refused under the default limit. A 7-billion-point flight at 0.1 m (about 200 GB of grids) needs a restricted
+  `--occlusion-extent`. Scratch also holds the whole-grid counts (12 bytes per voxel).
+- **PLY placement.** The meshes use OccPy's vertex and face layout (8 corners in `calculate_voxel_corners` order,
+  12 triangles per voxel, `X, Y, Z, data` as float64) but place each cube on its own voxel centre. OccPy's
+  `array_3d_to_2d` pairs the values with `np.meshgrid` coordinates in `xy` order, so X and Y are swapped on non-square
+  grids, and it uses the voxel minimum as the cube centre (half a voxel off). The normalised meshes use the height
+  above ground for Z. OccPy's `Occl` mesh holds the class-4 (unobserved) voxels; it is kept as named.
+- **Fraction transects** use the per-voxel occluded fraction (Nocc over all passes) of the normalised grids as the
+  `OcclFrac` grid OccPy expects; OccPy does not produce that grid itself.
+- **Return mode.** The tracer groups each echo by its own return fields, so `single_return` changes no voxel here:
+  `on` traces every echo as its own pulse after OccPy's checks (it refuses multi-return data), `off` refuses all-zero
+  return fields and warns on single-return data, and `--occlusion-check-returns-all-files` refuses files that
+  disagree. The probe trusts the LAS header counts when they add up, else it scans the return fields, as OccPy does.
+- **Not applicable.** `points_per_iter` (the tool streams GPS-time windows and tiles) and `is_mobile` (a moving path
+  or `--scan-positions` decides it). The pyvista and interactive viewers need a display and are not ported; the
+  3Dtrees viewer shows the COPC. RIEGL RXP/RDBX input (`OccPyRIEGL`) needs RIEGL's proprietary libraries and is not
+  supported.

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased additions
+
+- **OccPy outputs on request** (OccPy 0.3.0, Daniel Kükenbrink, MIT): the whole-grid `Nhit`, `Nmiss`, `Nocc` and
+  `Classification` arrays (`--occlusion-grids`), DTM and DSM from the hits with OccPy's optional smoothing
+  (`--occlusion-dtm-out`, `--occlusion-dsm-out`, `--occlusion-dtm-sigma`, `--occlusion-dsm-sigma`), the
+  height-normalised grids with CHM and OcclFrac2D (`--occlusion-normalized-grids`, ground and top selectable),
+  PLY voxel meshes (`--occlusion-ply`) and the transect, profile and terrain figures (`--occlusion-transect-png`,
+  `--occlusion-profile-png`, `--occlusion-terrain-png`). On 1925 at 0.5 m and 0.1 m every array equals upstream
+  OccPy 45b60f2. The COPC and COG are unchanged. Exports above `--occlusion-export-max-gib` (8) are refused
+  before tracing.
+- **Return-mode switches** `--occlusion-single-return auto|on|off` and `--occlusion-check-returns-all-files`
+  (OccPy `single_return`, `check_returns_all_files`), with OccPy's refusals and warnings.
+- The image adds matplotlib 3.11.2 for the figures.
+
 ## 1.0.1
 
 Occlusion follows OccPy 0.3.0 (Kükenbrink et al. 2017; dkueken/OccPy, MIT) voxel by voxel and gains every OccPy
