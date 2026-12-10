@@ -28,9 +28,9 @@ upstream OccPy 45b60f2 on the same float grid (0 mismatches at 0.5 m and 0.1 m).
 - Untwine's temporary bins and the voxel LAS are removed as soon as the COPC exists; band intermediates above
   8 GiB are written compressed.
 - **Memory**: block column extrema are kept on scratch instead of in memory (2585 at 0.1 m: 57.8 → 0.6 GiB while
-  reading), tracing jobs carry only their own layer ranges, and wide COGs whose COG-driver strip would exceed 2 GiB
-  are written band-interleaved with overviews first (same pixels, 2–4x larger files). 1844 and 2014 at 0.1 m now
-  need 4.4–4.6 GiB in total (main and workers). The debug report records `peak_anon_bytes`, the job's private
+  reading) and tracing jobs carry only their own layer ranges. 2014 and 1844 at 0.1 m now need 6.7–7.9 GiB in
+  total (main and workers); the peak is the COG driver's full-width strip, kept for the proper COG layout and 2–4x
+  smaller files than a band-interleaved GeoTIFF. The debug report records `peak_anon_bytes`, the job's private
   memory peak, for sizing Galaxy requests.
 
 ## 1.0.0
