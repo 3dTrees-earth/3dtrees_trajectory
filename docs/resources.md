@@ -63,7 +63,7 @@ page cache. That is what a job needs; container caps and cgroup peaks also count
 | 2014 | 0.1 m | 7.9 GiB | 6.7 GiB | 38 min (geos loaded) |
 | 1844 (7.7 GB, 678 M points) | 0.5 m | 6.3 GiB main (1.0.0) | 3.9 GiB | 5 min |
 | 1844 | 0.1 m | 7.8 GiB | 7.9 GiB | 53 min (geos loaded) |
-| 2585 (70 GB, 7 B points, 2.7 km²), planning only | 0.1 m | 57.8 GiB main | 10.6 GiB main | - |
+| 2585 (70 GB, 7 B points, 2.7 km²) | 0.1 m | 57.8 GiB main (planning) | ~27 GiB, 2.0 TB spill | stopped: 7 of 163 tiles in 3.3 h |
 
 What changed: block column extrema go to scratch as they are read (8 bytes per point stayed in memory before);
 each tracing job carries only its window's layer ranges; spill buffers are 1 MiB per tile. At 0.1 m the peak is now
@@ -144,11 +144,12 @@ RSS was 3.56 GB. The largest input charged 77.30 GB to its cgroup, which also ac
 For 2585, the delivered-path median horizontal error remains 37.8 m. Quality labels measure pulse fit residuals.
 
 Draft for 1.0.1 (not deployed): request the measured private peak plus about 20 %. 1.0.1 needs 3.9 GiB on 2014 and
-1844 at 0.5 m, 6.7 GiB (2014) and 7.9 GiB (1844) at 0.1 m, and about 11 GiB of main memory on 2585 at 0.1 m
-(planning measured, tracing not run). The 0.1 m peak is the COG copy and grows with raster width times bands, not
-input size; confirm 2585 before deploying.
+1844 at 0.5 m and 6.7 GiB (2014) and 7.9 GiB (1844) at 0.1 m. The 0.1 m peak is the COG copy and grows with raster
+width times bands, not input size. 2585 at 0.1 m is not feasible (2.0 TB spill, about 3 days of tracing at 10
+cores, ~27 GiB memory; stopped after 7 of 163 tiles), so the 0.1 m request covers inputs up to about 8 GB; larger
+flights run at 0.5 m.
 
 ```yaml
 cores: 10
-mem: min(140, 10 + input_size * 0.2)  # GB: 2014 10.1, 1844 11.5, 2585 24 (was 20 + 0.55 x size: 24 GB for 1844)
+mem: min(140, 10 + input_size * 0.2)  # GB: 2014 10.1, 1844 11.5 (was 20 + 0.55 x size: 24 GB for 1844)
 ```

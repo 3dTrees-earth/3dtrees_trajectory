@@ -1,23 +1,9 @@
 # Changelog
 
-## Unreleased additions
-
-- **OccPy outputs on request** (OccPy 0.3.0, Daniel Kükenbrink, MIT): the whole-grid `Nhit`, `Nmiss`, `Nocc` and
-  `Classification` arrays (`--occlusion-grids`), DTM and DSM from the hits with OccPy's optional smoothing
-  (`--occlusion-dtm-out`, `--occlusion-dsm-out`, `--occlusion-dtm-sigma`, `--occlusion-dsm-sigma`), the
-  height-normalised grids with CHM and OcclFrac2D (`--occlusion-normalized-grids`, ground and top selectable),
-  PLY voxel meshes (`--occlusion-ply`) and the transect, profile and terrain figures (`--occlusion-transect-png`,
-  `--occlusion-profile-png`, `--occlusion-terrain-png`). On 1925 at 0.5 m and 0.1 m every array equals upstream
-  OccPy 45b60f2. The COPC and COG are unchanged. Exports above `--occlusion-export-max-gib` (8) are refused
-  before tracing.
-- **Return-mode switches** `--occlusion-single-return auto|on|off` and `--occlusion-check-returns-all-files`
-  (OccPy `single_return`, `check_returns_all_files`), with OccPy's refusals and warnings.
-- The image adds matplotlib 3.11.2 for the figures.
-
 ## 1.0.1
 
 Occlusion follows OccPy 0.3.0 (Kükenbrink et al. 2017; dkueken/OccPy, MIT) voxel by voxel and gains every OccPy
-capability. On dataset 1925 and on OccPy's TLS demo, each voxel's class and hit, miss and occluded counts equal
+capability except RIEGL raw input (RXP/RDBX needs RIEGL's proprietary libraries). On dataset 1925 and on OccPy's TLS demo, each voxel's class and hit, miss and occluded counts equal
 upstream OccPy 45b60f2 on the same float grid (0 mismatches at 0.5 m and 0.1 m).
 
 - **Exact OccPy traversal.** Echo coordinates are no longer nudged by `voxel·1e-7`, and rays step on the uncropped
@@ -30,6 +16,17 @@ upstream OccPy 45b60f2 on the same float grid (0 mismatches at 0.5 m and 0.1 m).
 - **OccPy options**: `--occlusion-extent` (plot_dim), `--dsm` (canopy top), `--occlusion-lower-threshold` (adds OccPy's
   column fraction OcclFrac2D as a COG band; with `--dtm` the DTM is read as OccPy reads it),
   `--occlusion-cleanup-incomplete-pulses` (cleanup_incomplete_pulses). All off by default.
+- **OccPy outputs on request** (OccPy 0.3.0, Daniel Kükenbrink, MIT): the whole-grid `Nhit`, `Nmiss`, `Nocc` and
+  `Classification` arrays (`--occlusion-grids`), DTM and DSM from the hits with OccPy's optional smoothing
+  (`--occlusion-dtm-out`, `--occlusion-dsm-out`, `--occlusion-dtm-sigma`, `--occlusion-dsm-sigma`), the
+  height-normalised grids with CHM and OcclFrac2D (`--occlusion-normalized-grids`, ground and top selectable),
+  PLY voxel meshes (`--occlusion-ply`) and the transect, profile and terrain figures (`--occlusion-transect-png`,
+  `--occlusion-profile-png`, `--occlusion-terrain-png`). On 1925 at 0.5 m and 0.1 m every array equals upstream
+  OccPy 45b60f2. The COPC and COG are unchanged. Exports above `--occlusion-export-max-gib` (8) are refused
+  before tracing.
+- **Return-mode switches** `--occlusion-single-return auto|on|off` and `--occlusion-check-returns-all-files`
+  (OccPy `single_return`, `check_returns_all_files`), with OccPy's refusals and warnings.
+- The image adds matplotlib 3.11.2 for the figures.
 - **TLS** (`--scan-positions`, `--scan-ids`, `--scan-id-slice`): one file per scan, pulses start at the scan
   position, scans linked to positions as in OccPy. Needs GPS time. The 3Dtrees default workflow stays ULS/MLS.
 - **0.1 m voxels on large flights.** When GPS-time windows would repeat the grid (more than 8 GiB of counts), the
