@@ -142,6 +142,66 @@ def _run(argv, output_locks) -> int:
     parser.add_argument("--occlusion-cleanup-incomplete-pulses", action="store_true",
                         help="renumber the returns of incomplete pulses and trace them (OccPy's "
                              "cleanup_incomplete_pulses); by default they are left out")
+    exports = parser.add_argument_group(
+        "OccPy outputs", "optional, as OccPy writes them (OccPy 0.3.0, MIT, Daniel Kuekenbrink). The counts are then "
+        "kept for every voxel of the grid; all of them need --occlusion-copc and --occlusion-cog")
+    exports.add_argument("--occlusion-grids", type=Path, metavar="NPZ",
+                         help="Nhit, Nmiss, Nocc (int32) and Classification (uint8) of the whole grid, indexed "
+                              "[x, y, z] from the grid minimum, with plot_dim and vox_dim (save_raytracing_output)")
+    exports.add_argument("--occlusion-normalized-grids", type=Path, metavar="NPZ",
+                         help="height-normalised Nhit_norm, Nmiss_norm, Nocc_norm, Classification_norm, chm and "
+                              "OcclFrac2D (util.normalize_occlusion_grids)")
+    exports.add_argument("--occlusion-normalize-ground", choices=("auto", "dtm", "hits"), default="auto",
+                         help="ground of the normalised grids and figures: the --dtm raster or the lowest hit per "
+                              "column (terrainmodel.nhit_to_dtm); auto: --dtm when given, else hits")
+    exports.add_argument("--occlusion-normalize-top", choices=("auto", "dsm", "hits", "last_hit"), default="auto",
+                         help="top of the normalised columns: the --dsm raster, the highest hit raster "
+                              "(nhit_to_dsm), or OccPy's no-DSM rule (last hit, last_hit); auto: --dsm when given, "
+                              "else last_hit")
+    exports.add_argument("--occlusion-dtm-out", type=Path, metavar="TIF",
+                         help="terrain from the lowest hit per column (terrainmodel.nhit_to_dtm)")
+    exports.add_argument("--occlusion-dsm-out", type=Path, metavar="TIF",
+                         help="surface from the highest hit per column (terrainmodel.nhit_to_dsm)")
+    exports.add_argument("--occlusion-dtm-sigma", type=float, metavar="VOXELS",
+                         help="Gaussian smoothing of the hit terrain in voxels (nhit_to_dtm smoothing_sigma); none "
+                              "by default")
+    exports.add_argument("--occlusion-dsm-sigma", type=float, metavar="VOXELS",
+                         help="Gaussian smoothing of the hit surface in voxels (nhit_to_dsm smoothing_sigma)")
+    exports.add_argument("--occlusion-ply", type=Path, metavar="ZIP",
+                         help="PLY voxel meshes (output_voxels): Nhit, Nmiss, Nocc, Classification, Occl and, with "
+                              "the normalised grids, their _norm meshes")
+    exports.add_argument("--occlusion-transect-png", type=Path, metavar="PNG",
+                         help="transect figure of the normalised grids (visualization.plot_transect)")
+    exports.add_argument("--occlusion-transect-axis", type=int, choices=(0, 1, 2), default=0,
+                         help="0: YZ (projected along X, default), 1: XZ, 2: XY")
+    exports.add_argument("--occlusion-transect-range", type=int, nargs=2, metavar=("START", "END"),
+                         help="voxel indices along the axis (default: the whole axis)")
+    exports.add_argument("--occlusion-transect-mode", choices=("binary", "fraction"), default="binary",
+                         help="binary: share of occluded voxels on fixed scales; fraction (axis 1): mean voxel "
+                              "occluded fraction above 0.8 on stretched scales")
+    exports.add_argument("--occlusion-transect-vert-buffer", type=float, default=0, metavar="M",
+                         help="padding above the canopy in metres")
+    exports.add_argument("--occlusion-transect-nhit-range", type=float, nargs=2, metavar=("MIN", "MAX"),
+                         default=(1, 100000), help="hit-count colour scale in binary mode (default 1 100000)")
+    exports.add_argument("--occlusion-profile-png", type=Path, metavar="PNG",
+                         help="vertical profile of filled, occluded and empty voxels (visualization.plot_profile)")
+    exports.add_argument("--occlusion-profile-low-threshold", type=float, default=0, metavar="M",
+                         help="leave out the lowest metres above ground (low_thresh)")
+    exports.add_argument("--occlusion-profile-vert-buffer", type=float, default=0, metavar="M",
+                         help="padding above the highest layer (vertBuffer)")
+    exports.add_argument("--occlusion-profile-max-percentage", type=float, default=100, metavar="PERCENT",
+                         help="x-axis maximum (max_percentage)")
+    exports.add_argument("--occlusion-terrain-png", type=Path, metavar="PNG",
+                         help="hit DTM, DSM and CHM side by side (visualization.plot_terrain_models)")
+    exports.add_argument("--occlusion-export-max-gib", type=float, default=8, metavar="GIB",
+                         help="refuse grid, normalised and PLY exports above this uncompressed size (default 8)")
+    parser.add_argument("--occlusion-single-return", choices=("auto", "on", "off"), default="auto",
+                        help="OccPy's single_return: on traces every echo as its own pulse and refuses multi-return "
+                             "data; off keeps pulse grouping and refuses all-zero return fields; auto groups each "
+                             "echo by its own return fields (default)")
+    parser.add_argument("--occlusion-check-returns-all-files", action="store_true",
+                        help="probe every file for its return mode instead of the first, and refuse files that "
+                             "disagree (OccPy's check_returns_all_files)")
     parser.add_argument("--voxel", default="0.5", help="occlusion voxel size and COG height-band step in metres (default 0.5)")
     parser.add_argument("--grid-memory-gib", type=float, default=16,
                         help="soft occlusion worker budget in GiB before further GPS-time splitting (default 16, maximum 64)")
@@ -155,8 +215,11 @@ def _run(argv, output_locks) -> int:
         parser.error("--debug without -o/--output requires --report PATH")
 
     occlusion_paths = tuple(p for p in (args.occlusion_copc, args.occlusion_cog) if p is not None)
+    export_paths = tuple(p for p in (args.occlusion_grids, args.occlusion_normalized_grids, args.occlusion_dtm_out,
+                                     args.occlusion_dsm_out, args.occlusion_ply, args.occlusion_transect_png,
+                                     args.occlusion_profile_png, args.occlusion_terrain_png) if p is not None)
     report_path = (args.report or args.output.with_suffix(".report.json")) if args.debug else None
-    products = ((args.output,) if args.output is not None else ()) + occlusion_paths
+    products = ((args.output,) if args.output is not None else ()) + occlusion_paths + export_paths
     threads = None
     error_message = None
     safe_products = False
@@ -197,12 +260,30 @@ def _run(argv, output_locks) -> int:
             raise ValueError("--occlusion-skip-empty requires --occlusion-copc and --occlusion-cog.")
         occlusion_options = (("--dsm", args.dsm is not None), ("--occlusion-extent", args.occlusion_extent is not None),
                              ("--occlusion-lower-threshold", args.occlusion_lower_threshold is not None),
-                             ("--occlusion-cleanup-incomplete-pulses", args.occlusion_cleanup_incomplete_pulses))
+                             ("--occlusion-cleanup-incomplete-pulses", args.occlusion_cleanup_incomplete_pulses),
+                             ("OccPy grid, raster and figure outputs", bool(export_paths)),
+                             ("--occlusion-single-return", args.occlusion_single_return != "auto"),
+                             ("--occlusion-check-returns-all-files", args.occlusion_check_returns_all_files))
         for option, given in occlusion_options:
             if given and not occlusion_paths:
                 raise ValueError(f"{option} requires --occlusion-copc and --occlusion-cog.")
         if args.occlusion_lower_threshold is not None and not args.occlusion_lower_threshold >= 0:
             raise ValueError("--occlusion-lower-threshold must be zero or more metres.")
+        for option, value in (("--occlusion-dtm-sigma", args.occlusion_dtm_sigma),
+                              ("--occlusion-dsm-sigma", args.occlusion_dsm_sigma)):
+            if value is not None and not (math.isfinite(value) and value >= 0):
+                raise ValueError(f"{option} must be zero or more voxels.")
+        if not math.isfinite(args.occlusion_export_max_gib) or args.occlusion_export_max_gib <= 0:
+            raise ValueError("--occlusion-export-max-gib must be positive.")
+        if args.occlusion_normalize_ground == "dtm" and args.dtm is None:
+            raise ValueError("--occlusion-normalize-ground dtm requires --dtm.")
+        if args.occlusion_normalize_top == "dsm" and args.dsm is None:
+            raise ValueError("--occlusion-normalize-top dsm requires --dsm.")
+        if args.occlusion_transect_range is not None and not 0 <= args.occlusion_transect_range[0] < args.occlusion_transect_range[1]:
+            raise ValueError("--occlusion-transect-range needs 0 <= START < END.")
+        if args.occlusion_transect_mode == "fraction" and args.occlusion_transect_axis != 1:
+            print("warning: OccPy's fraction transect mode changes only axis 1; other axes are drawn as binary "
+                  "shares with stretched scales.", file=sys.stderr)
         try:
             voxel = float(args.voxel)
         except ValueError:
@@ -585,19 +666,54 @@ def _occlusion(args, path_inputs, resources, info, threads, indexed_clouds, path
         if not blocks:
             return {"error": "The scans have no GPS time to group returns into pulses."}
         pathset = pathset.with_time_range(min(b.time_min for b in blocks), max(b.time_max for b in blocks))
+    from . import occpy_exports, return_mode
+
+    exports = None
+    if any(getattr(args, name) is not None for name in (
+            "occlusion_grids", "occlusion_normalized_grids", "occlusion_dtm_out", "occlusion_dsm_out", "occlusion_ply",
+            "occlusion_transect_png", "occlusion_profile_png", "occlusion_terrain_png")):
+        start, end = args.occlusion_transect_range or (None, None)
+        exports = occpy_exports.Exports(
+            grids=args.occlusion_grids, normalized=args.occlusion_normalized_grids, dtm_out=args.occlusion_dtm_out,
+            dsm_out=args.occlusion_dsm_out, ply=args.occlusion_ply, transect_png=args.occlusion_transect_png,
+            profile_png=args.occlusion_profile_png, terrain_png=args.occlusion_terrain_png,
+            dtm_sigma=args.occlusion_dtm_sigma, dsm_sigma=args.occlusion_dsm_sigma,
+            norm_ground=args.occlusion_normalize_ground, norm_top=args.occlusion_normalize_top,
+            lower_threshold=args.occlusion_lower_threshold or 0.0,
+            transect=dict(axis=args.occlusion_transect_axis, start_ind=start, end_ind=end,
+                          mode=args.occlusion_transect_mode, vertBuffer=args.occlusion_transect_vert_buffer,
+                          nhit_min=args.occlusion_transect_nhit_range[0], nhit_max=args.occlusion_transect_nhit_range[1]),
+            profile=dict(low_thresh=args.occlusion_profile_low_threshold,
+                         vertBuffer=args.occlusion_profile_vert_buffer,
+                         max_percentage=args.occlusion_profile_max_percentage),
+            max_bytes=int(args.occlusion_export_max_gib * 2**30))
+    single_files = info.single_return_files
+    returns = None
     try:
-        return occlusion.run(
+        force, return_warnings, returns = return_mode.resolve(args.clouds, args.occlusion_single_return,
+                                                              args.occlusion_check_returns_all_files)
+    except (OSError, ValueError) as error:
+        raise_if_oom(error)
+        return {"error": str(error)}
+    if force:
+        single_files = list(range(len(args.clouds)))
+    path_warnings = [*path_warnings, *return_warnings]
+    try:
+        result = occlusion.run(
             args.clouds, time, xyz, args.occlusion_copc, args.occlusion_cog, voxel=args.voxel,
             dtm=args.dtm, scratch=args.occlusion_copc.resolve().parent,
             source="stations" if method == "stations" else "delivered" if check else "estimated",
             quality="rough" if method in ("scan_angle", "lines_scan_angle") or info.single_return_files else None,
             path_method=method, path_quality=path_quality, path_warnings=path_warnings,
-            delivered_check=check, threads=threads, prepared=indexed_clouds, single_files=info.single_return_files,
+            delivered_check=check, threads=threads, prepared=indexed_clouds, single_files=single_files,
             budget=int(args.grid_memory_gib * 2**30), resources=resources, pathset=pathset,
             empty=not args.occlusion_skip_empty, collinear=args.occlusion_collinear_sensor,
             plot_dim=args.occlusion_extent, dsm=args.dsm, lower_threshold=args.occlusion_lower_threshold,
-            cleanup_incomplete=args.occlusion_cleanup_incomplete_pulses,
+            cleanup_incomplete=args.occlusion_cleanup_incomplete_pulses, exports=exports,
         )
+        if args.occlusion_single_return != "auto" or args.occlusion_check_returns_all_files:
+            result["return_mode"] = returns
+        return result
     except (occlusion.TerrainError, CheckpointStorageError):
         raise
     except (OSError, ValueError, ImportError, LaspyException, LazrsError) as error:

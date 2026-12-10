@@ -36,7 +36,7 @@ from .cloud import is_copc, open_cloud
 from .output import delivered_miss_flag
 from .pulses import Pulses, _crs, _time_system, cloud_crs, is_local_geocentric
 from .resources import OutOfMemory, RunResources, available_memory, decoding_threads, raise_if_oom
-from . import ray_walk, time_windows
+from . import occpy_exports, ray_walk, time_windows
 from .window_input import ScanIndex
 from .window_jobs import execute, finished, identify, lock_job
 
@@ -677,7 +677,7 @@ def _build_cog_overviews(raster: Path, block: int, threads: int) -> None:
 
 def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt, tags, work, resources, slots,
                     raster_columns, empty=False, surface_columns=None, lower_threshold=None, occpy_base=None,
-                    dsm_index=None, block_ground=None, block_top=None):
+                    dsm_index=None, block_ground=None, block_top=None, product_ranges=None):
     import rasterio
     from rasterio.shutil import copy as copy_raster
     from rasterio.transform import from_origin
@@ -738,6 +738,11 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         xs, ys, z = block
         counts = read_counts(block)
         hits = counts[0] > 0
+        if product_ranges is not None:
+            # Whole columns are stored for the OccPy exports: take the canopy top from the band a run without
+            # them stores, so the products stay the same.
+            band = (layers[z] >= product_ranges[0][xs, ys, None]) & (layers[z] < product_ranges[1][xs, ys, None])
+            hits = hits & band
         local_top = np.where(hits.any(axis=2), z.stop - 1 - hits[:, :, ::-1].argmax(axis=2), -1)
         heights = (centres[z] - ground[xs, ys, None]).astype(np.float32)
         threshold = np.minimum(top[xs, ys], local_top)
@@ -852,10 +857,11 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         budget: int = DEFAULT_BUDGET, resources: RunResources | None = None,
         threads: int | None = None, prepared=None, single_files=(), pathset=None, empty: bool = True,
         collinear: str = "auto", plot_dim=None, dsm: Path | None = None, lower_threshold: float | None = None,
-        cleanup_incomplete: bool = False) -> dict:
+        cleanup_incomplete: bool = False, exports=None) -> dict:
     """Trace disjoint GPS-time windows and sum the voxel counts before classification. ``pathset`` (several
     delivered paths, each pulse segment on its own path) replaces ``time`` and ``xyz``. ``empty=False`` leaves the
-    empty (seen-through) voxels out of the COPC."""
+    empty (seen-through) voxels out of the COPC. ``exports`` (occpy_exports.Exports) adds OccPy's grid outputs;
+    the counts are then kept for every voxel of the grid."""
     if collinear not in ("auto", "on", "off"):
         raise ValueError("collinear must be auto, on or off")
     # OccPy's move_senspos_to_collinearity: auto applies it where OccPy's missed-return warning would recommend it,
@@ -883,6 +889,9 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         raise ValueError("Occlusion requires scanner-order LAS/LAZ. Supply the standardized files instead of COPC.")
     _validate_source(index)
     full_grid = index.grid
+    full_columns = exports is not None and exports.active
+    if full_columns:
+        occpy_exports.precheck(full_grid.shape, exports)
     time_bounds = span[0] - TIME_MARGIN, np.nextafter(span[1] + TIME_MARGIN, np.inf)
     with _stage(resources, "finalize extent/crop") as extent:
         low, high = index.surfaces(*time_bounds, extent)
@@ -907,7 +916,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             # OccPy's OcclFrac2D needs its own ground index (zind_dtm) from the DTM as OccPy resamples it.
             occpy_base = np.floor((_occpy_surface(dtm, full_grid) - full_grid.origin[2]) / full_grid.voxel)
         grid, top, ground, spikes = _crop(full_grid, low, high, terrain, raster_columns)
-        if occpy_base is not None:
+        if occpy_base is not None or full_columns:
             # The band spans whole columns (OccPy reads up to the grid top where a column has no hit): keep the
             # uncropped grid and store full columns from the lower of both grounds.
             offset = round((grid.origin[2] - full_grid.origin[2]) / full_grid.voxel)
@@ -930,6 +939,11 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         layer_ranges = first, np.full(grid.shape[:2], grid.shape[2], np.int32)
         block_ground = np.minimum(ground, grid.origin[2] + occpy_base * grid.voxel)
         block_top = np.full(grid.shape[:2], grid.shape[2] - 2, np.int32)
+    product_ranges = None
+    if full_columns:
+        # OccPy's grids hold every voxel: store whole columns (the products still use their own band).
+        product_ranges = layer_ranges
+        layer_ranges = np.zeros(grid.shape[:2], np.int32), np.full(grid.shape[:2], grid.shape[2], np.int32)
     with _stage(resources, "plan GPS-time windows") as planning:
         layout = time_windows.plan(index, grid, time, xyz, time_bounds, slots, min(budget, available_memory()), layer_ranges,
                                    pathset=pathset, stats=planning)
@@ -942,6 +956,7 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
                          *([["extent", *map(float, plot_dim)]] if plot_dim is not None else []),
                          *([["dsm", surface_digest]] if surface_digest is not None else []),
                          *(["cleanup_incomplete"] if cleanup_incomplete else []),
+                         *(["full_columns"] if full_columns else []),
                          [(w.lower, w.upper, [(s.start, s.stop) for s in w.bounds]) for w in layout],
                          *([terrain_digest] if terrain_digest is not None else []),
                          *([pathset.digest()] if pathset is not None else [])], time, xyz)
@@ -1024,10 +1039,22 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
             products = _write_products(grid, layout, layer_ranges, top, ground, staged_copc, staged_cog,
                                        crs_wkt, tags, merge, resources, slots, raster_columns, empty,
                                        surface_columns, lower_threshold, occpy_base, dsm_index,
-                                       block_ground, block_top)
+                                       block_ground, block_top, product_ranges)
+            export_files, export_report = {}, None
+            if full_columns:
+                with _stage(resources, "OccPy exports", scratch=work):
+                    read_counts = time_windows.count_blocks(work, layout, layer_ranges)
+                    export_files, export_report = occpy_exports.write(exports, grid, read_counts, crs_wkt, merge,
+                                                                      dtm, dsm)
+                    del read_counts
             _validate_source(index)
             os.replace(staged_copc, copc)
             os.replace(staged_cog, cog)
+            for destination, staged in export_files.items():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                pending = destination.with_name(f".{destination.name}.part")
+                shutil.move(staged, pending)
+                os.replace(pending, destination)
         shutil.rmtree(work)
     return {
         "method": "OccPy-compatible whole-grid traversal with compact window counts",
@@ -1051,4 +1078,5 @@ def run(paths: list[Path], time: np.ndarray, xyz: np.ndarray, copc: Path, cog: P
         **{key: sum(w.get(key, 0) for w in [*windows.values(), *spilled.values()]) for key in
            ("traversed_pulses", "missing_returns", "recovered_echoes", "unpaired_echoes")},
         **products,
+        **({"occpy_exports": export_report} if export_report is not None else {}),
     }

@@ -13,6 +13,7 @@ dependencies = [
   "scipy==1.16.3",
   "pyproj==3.7.2",  # laspy needs it to read the CRS from the header
   "rasterio==1.4.3",  # occlusion COG
+  "matplotlib==3.11.2",  # OccPy transect, profile and terrain figures
 ]
 # The package builds its C++17 ray walker. Occlusion also needs Untwine 1.5.1
 # at /opt/untwine/bin/untwine, or an executable set in TRAJECTORY_UNTWINE.
