@@ -636,7 +636,9 @@ def write(exports: Exports, grid, read_counts, crs_wkt, work: Path, dtm: Path | 
         staged[exports.grids] = target
     hit_dtm = hit_dsm = None
     hit_files = {}
-    if exports.needs_hit_surfaces:
+    # "auto" ground/top resolve to the hits when no DTM/DSM is given, so decide on the resolved sources.
+    sources = resolve_sources(exports, dtm, dsm) if exports.needs_normalized else ()
+    if exports.needs_hit_surfaces or "hits" in sources:
         hit_dtm = smooth_elevation(elevation_from_hits(store.low, dim, vox_dim), exports.dtm_sigma)
         hit_dsm = smooth_elevation(elevation_from_hits(store.high, dim, vox_dim), exports.dsm_sigma)
         for name, data, destination in (("dtm", hit_dtm, exports.dtm_out), ("dsm", hit_dsm, exports.dsm_out)):
@@ -653,7 +655,7 @@ def write(exports: Exports, grid, read_counts, crs_wkt, work: Path, dtm: Path | 
             staged[exports.terrain_png] = target
     normalized = None
     if exports.needs_normalized:
-        ground, top = resolve_sources(exports, dtm, dsm)
+        ground, top = sources
         dtm_data = read_occpy_raster(hit_files["dtm"] if ground == "hits" else dtm, dim, vox_dim, nx, ny)
         dsm_data = None
         if top in ("dsm", "hits"):

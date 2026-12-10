@@ -351,6 +351,27 @@ def test_cli_grids_equal_the_whole_grid_reference(tmp_path):
         np.testing.assert_array_equal(a.read(), b.read())
 
 
+@needs_untwine
+@pytest.mark.parametrize("flag,name", [
+    ("--occlusion-grids", "g.npz"), ("--occlusion-normalized-grids", "n.npz"), ("--occlusion-dtm-out", "dtm.tif"),
+    ("--occlusion-dsm-out", "dsm.tif"), ("--occlusion-ply", "v.zip"),
+    pytest.param("--occlusion-transect-png", "t.png", marks=needs_mpl),
+    pytest.param("--occlusion-profile-png", "p.png", marks=needs_mpl),
+    pytest.param("--occlusion-terrain-png", "d.png", marks=needs_mpl),
+])
+def test_each_export_alone_without_dtm(tmp_path, flag, name):
+    """Each export on its own, ground and top on auto without a DTM or DSM (they resolve to the hits)."""
+    cloud = tmp_path / "flight.laz"
+    time, xyz = flight(cloud, seconds=1, rate=200)
+    path = tmp_path / "delivered.csv"
+    rows = "\n".join(f"{t:.6f},{x:.4f},{y:.4f},{z:.4f}" for t, (x, y, z) in zip(time, xyz))
+    path.write_text(f"# format: 3dtrees-trajectory/1\ntime,x,y,z\n{rows}\n")
+    assert main([str(cloud), "--trajectory", str(path), "--voxel", "0.5", "--occlusion-copc",
+                 str(tmp_path / "o.copc.laz"), "--occlusion-cog", str(tmp_path / "o.tif"), flag,
+                 str(tmp_path / name)]) == 0
+    assert (tmp_path / name).stat().st_size > 0
+
+
 def test_exports_need_the_occlusion_products(tmp_path, capsys):
     cloud = tmp_path / "flight.laz"
     flight(cloud, seconds=1, rate=100)
