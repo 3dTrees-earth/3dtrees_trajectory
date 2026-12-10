@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0
+## 1.0.1
 
 Occlusion follows OccPy 0.3.0 (Kükenbrink et al. 2017; dkueken/OccPy, MIT) voxel by voxel and gains every OccPy
 capability. On dataset 1925 and on OccPy's TLS demo, each voxel's class and hit, miss and occluded counts equal

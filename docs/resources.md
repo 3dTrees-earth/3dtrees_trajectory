@@ -50,12 +50,12 @@
 
 Memory grows about (0.5/voxel)^2.5 below 0.5 m. Very large flights at 0.25 m can exceed 140 GB and then exit 127.
 
-### Memory in 1.1.0
+### Memory in 1.0.1
 
 The debug report records `resources.peak_anon_bytes`: the private memory of the job and all its workers, without
 page cache. That is what a job needs; container caps and cgroup peaks also count reclaimable file cache.
 
-| Run (10 cores) | voxel | 1.1.0 before memory work | 1.1.0 | wall |
+| Run (10 cores) | voxel | 1.0.1 before memory work | 1.0.1 | wall |
 | --- | ---: | ---: | ---: | ---: |
 | 1925 (5 M points) | 0.5 m | - | 0.6 GiB | 2 min |
 | 1925 | 0.1 m | 7.3 GiB (RSS) | 3.1 GiB | 2 min |
@@ -69,7 +69,7 @@ What changed: block column extrema go to scratch as they are read (8 bytes per p
 each tracing job carries only its window's layer ranges; spill buffers are 1 MiB per tile. At 0.1 m the peak is now
 the COG copy: the GDAL COG driver reads a full-width strip of every band (about 6 GB on 2014). A band-interleaved
 classic COG avoids it (4.4-4.6 GiB in total) but holds the same pixels in 2-4 times larger files (1844 at 0.1 m:
-2.0 instead of 0.47 GB; 2014: 2.0 instead of 1.1 GB), so 1.1.0 keeps the COG driver.
+2.0 instead of 0.47 GB; 2014: 2.0 instead of 1.1 GB), so 1.0.1 keeps the COG driver.
 
 At 0.1 m on 2014 and 1844 the counts take 12-48 GB of scratch and the spill 8 GB; products are listed above.
 
@@ -80,7 +80,7 @@ At 0.1 m on 2014 and 1844 the counts take 12-48 GB of scratch and the spill 8 GB
 ```yaml
 cores: 6 if input_size <= 5 else 10
 mem: min(140, 20 + (input_size * 0.55))            # GB, input = standardized LAZ collection
-rules:                                             # voxels under 0.5 m (1.1.0 draft for 0.1 m below)
+rules:                                             # voxels under 0.5 m (1.0.1 draft for 0.1 m below)
   mem: min(140, 20 + (input_size * 0.55) * (0.5 / voxel) ** 2.75)
 ```
 
@@ -143,7 +143,7 @@ Across all 36 jobs the median wall time was 17.06 s, compared with 26.97 s in th
 RSS was 3.56 GB. The largest input charged 77.30 GB to its cgroup, which also accounted for file cache.
 For 2585, the delivered-path median horizontal error remains 37.8 m. Quality labels measure pulse fit residuals.
 
-Draft for 1.1.0 (not deployed): request the measured private peak plus about 20 %. 1.1.0 needs 3.9 GiB on 2014 and
+Draft for 1.0.1 (not deployed): request the measured private peak plus about 20 %. 1.0.1 needs 3.9 GiB on 2014 and
 1844 at 0.5 m, 6.7 GiB (2014) and 7.9 GiB (1844) at 0.1 m, and about 11 GiB of main memory on 2585 at 0.1 m
 (planning measured, tracing not run). The 0.1 m peak is the COG copy and grows with raster width times bands, not
 input size; confirm 2585 before deploying.

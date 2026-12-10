@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-## Not supported in 1.1.0
+## Not supported in 1.0.1
 
 - **TLS without GPS time**: TLS scans need GPS time to group returns into pulses (OccPy can trace single-return
   scans without it). The 3Dtrees platform does not start the tool for TLS.
