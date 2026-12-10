@@ -562,3 +562,20 @@ def test_tls_scan_positions_trace_each_scan_from_its_station(tmp_path):
                  "--occlusion-cog", str(cog), "--voxel", "1"]) == 0  # no report or path CSV needed
     assert main([str(cloud), "--scan-positions", str(positions), "-o", str(tmp_path / "t.csv"),
                  "--occlusion-copc", str(copc), "--occlusion-cog", str(cog)]) == 2
+
+
+@needs_untwine
+def test_wide_cog_is_band_interleaved_with_the_same_pixels(tmp_path, monkeypatch):
+    cloud = tmp_path / "flight.laz"
+    time, xyz = flight(cloud, seconds=2, rate=300)
+    results = {}
+    for name, strip in (("cog", occlusion.COG_STRIP_BYTES), ("classic", 0)):
+        monkeypatch.setattr(occlusion, "COG_STRIP_BYTES", strip)
+        cog = tmp_path / f"{name}.tif"
+        occlusion.run([cloud], time, xyz, tmp_path / f"{name}.copc.laz", cog, voxel=0.1, threads=1)
+        with rasterio.open(cog) as raster:
+            results[name] = (raster.read(), raster.profile.get("interleave"), raster.count,
+                             raster.tags(ns="IMAGE_STRUCTURE").get("LAYOUT"))
+    assert results["cog"][2] > 32 and results["cog"][3] == "COG"
+    assert results["classic"][1] == "band"
+    np.testing.assert_array_equal(results["cog"][0], results["classic"][0])
