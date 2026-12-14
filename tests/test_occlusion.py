@@ -1,5 +1,6 @@
 import json
 import os
+from importlib.util import find_spec
 from pathlib import Path
 
 import laspy
@@ -111,6 +112,23 @@ def test_estimated_path_gives_trajectory_estimated_report_copc_and_cog(tmp_path)
         values = raster.read()
     finite = values[np.isfinite(values)]
     assert finite.size and finite.min() >= 0 and finite.max() <= 1
+
+
+@needs_untwine
+def test_occlusion_cog_uses_deflate_without_predictor(tmp_path, monkeypatch):
+    # Exercise the compressed band intermediate without needing an 8 GiB raster.
+    monkeypatch.setattr(occlusion, "RAW_INTERMEDIATE_BYTES", 0)
+    cloud = tmp_path / "flight.las"
+    time, sensor = flight(cloud, seconds=2, rate=100)
+    cog = tmp_path / "occlusion.tif"
+    occlusion.run([cloud], time, sensor, tmp_path / "voxels.copc.laz", cog, threads=1)
+    with rasterio.open(cog) as raster:
+        structure = raster.tags(ns="IMAGE_STRUCTURE")
+        assert structure["COMPRESSION"] == "DEFLATE"
+        assert structure.get("PREDICTOR", "1") == "1"
+        if find_spec("imagecodecs") is None:
+            tifffile = pytest.importorskip("tifffile")
+            np.testing.assert_array_equal(tifffile.imread(cog), raster.read().transpose(1, 2, 0))
 
 
 @needs_untwine

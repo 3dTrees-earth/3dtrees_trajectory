@@ -34,6 +34,8 @@ upstream OccPy 45b60f2 on the same float grid (0 mismatches at 0.5 m and 0.1 m).
   own columns. Products are byte-identical to time windows. 1844 (7.7 GB, 678 M points) at 0.1 m: 47 min, 7 GiB
   main and 15.5 GiB worker memory, 48 GB counts (1.0.0 could not plan it).
 - The lowest-hit ground median runs on 0.5 m cells below 0.5 m voxels (minutes → seconds at 0.1 m).
+- The COG now uses DEFLATE without a predictor. At 0.1 m on dataset 1925 it is about half the size with identical
+  pixels, and `tifffile` can read it without `imagecodecs`.
 - COG overviews are built before the COG copy (3.5x faster for many bands) with nearest resampling: overview pixels
   are real column shares (the driver's cubic default gave −0.16 to 1.20). Full-resolution pixels are unchanged.
 - Untwine's temporary bins and the voxel LAS are removed as soon as the COPC exists; band intermediates above

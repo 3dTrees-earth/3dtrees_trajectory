@@ -709,7 +709,7 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
     north = grid.origin[1] + ny * grid.voxel
     profile = dict(driver="GTiff", width=nx, height=ny, count=len(names), dtype="float32", nodata=np.nan,
                    transform=from_origin(grid.origin[0], north, grid.voxel, grid.voxel), crs=crs_wkt,
-                   tiled=True, blockxsize=128, blockysize=128, compress="DEFLATE", predictor=3,
+                   tiled=True, blockxsize=128, blockysize=128, compress="DEFLATE", predictor=1,
                    BIGTIFF="IF_SAFER", SPARSE_OK=True)
     wide_raster = len(names) > 32
     if wide_raster:
@@ -720,7 +720,7 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
         # compression pass when the uncompressed raster is small; at 0.1 m it
         # reaches hundreds of GB (2014: 21 GB, compressed final COG 2.3 GB).
         if nx * ny * len(names) * 4 < min(shutil.disk_usage(work).free // 2, RAW_INTERMEDIATE_BYTES):
-            profile.update(compress="NONE", predictor=1)
+            profile["compress"] = "NONE"
     cache_mib = 512 if wide_raster else 128
     cog_threads = min(slots, 4) if wide_raster else 1
     # Each classifying thread holds one block of counts, classes and masks (about 72 bytes per voxel). Tall grids
@@ -831,7 +831,7 @@ def _write_products(grid, layout, layer_ranges, top, ground, copc, cog, crs_wkt,
                 # the proper COG layout and 2-4x smaller files.
                 _build_cog_overviews(raster, COG_BLOCK, cog_threads)
                 overviews["OVERVIEWS"] = "FORCE_USE_EXISTING"
-            copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=3, blocksize=COG_BLOCK,
+            copy_raster(raster, cog, driver="COG", compress="DEFLATE", predictor=1, blocksize=COG_BLOCK,
                         BIGTIFF="IF_SAFER", NUM_THREADS=str(cog_threads), **overviews)
             stage["bytes_written"] = cog.stat().st_size
     stats = {name: int(classes_total[code]) for name, code in

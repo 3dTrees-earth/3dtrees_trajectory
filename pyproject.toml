@@ -20,7 +20,7 @@ dependencies = [
 # The whole-grid reference tests use pip install --no-deps occpy_ls==0.3.0.
 
 [project.optional-dependencies]
-test = ["pytest==8.3.4"]
+test = ["pytest==8.3.4", "tifffile==2026.3.3"]
 
 [project.scripts]
 3dtrees-trajectory = "threedtrees_trajectory.cli:main"
